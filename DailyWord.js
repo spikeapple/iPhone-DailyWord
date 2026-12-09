@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.3.2";
+const SCRIPT_VERSION = "1.4.0";
 
 /*
  * 英文日文每日一單字
@@ -1045,56 +1045,98 @@ async function showLibrary() {
   }
 }
 
+// ================== 等級 ==================
+// 決定順序：小工具 Parameter → 腳本名稱（例如「每日一單字-中級」）→ App 選單設定的等級 → 初級
+const SETTINGS_FILE = fm.joinPath(DIR, "settings.json");
+const LEVEL_SCRIPT_BASE = "每日一單字";
+
+function levelFromName() {
+  const n = Script.name();
+  return Object.keys(LEVELS).find(lv => n.includes(lv)) || "";
+}
+function settingLevel() {
+  const s = readJSON(SETTINGS_FILE, {});
+  return LEVELS[s.level] ? s.level : DEFAULT_LEVEL;
+}
+function resolveLevel(param) {
+  if (param && String(param).trim()) return normalizeLevel(param);
+  return levelFromName() || settingLevel();
+}
+
+async function chooseLevelSetting() {
+  const lv = Object.keys(LEVELS);
+  const cur = settingLevel();
+  const j = await pick(`設定等級（目前：${cur}）`, lv.map(l => l === cur ? `${l}　✓` : l));
+  if (j === -1) return;
+  writeJSON(SETTINGS_FILE, { ...readJSON(SETTINGS_FILE, {}), level: lv[j] });
+  let msg = `這支手機的小工具會顯示「${lv[j]}」單字。\n（Parameter 有填等級、或選了「每日一單字-○級」腳本的小工具，以那邊為準。）\n桌面小工具會在下次重新整理時換過來。`;
+  if (levelFromName()) msg += `\n\n注意：你現在開的是「${Script.name()}」，這支腳本固定是 ${levelFromName()}。`;
+  await showMessage("已設定等級", msg);
+}
+
+// 把自己複製成「每日一單字-初級 / 中級 / 進階」三個腳本，編輯小工具時可以從 Script 下拉選單選等級
+async function createLevelScripts() {
+  const path = module.filename;
+  const isCloud = path.includes("Mobile Documents");
+  const sfm = isCloud ? FileManager.iCloud() : FileManager.local();
+  if (isCloud && !sfm.isFileDownloaded(path)) await sfm.downloadFileFromiCloud(path);
+  const code = sfm.readString(path);
+  const dir = path.substring(0, path.lastIndexOf("/"));
+  const made = [];
+  for (const lv of Object.keys(LEVELS)) {
+    const name = `${LEVEL_SCRIPT_BASE}-${lv}`;
+    sfm.writeString(sfm.joinPath(dir, name + ".js"), code);
+    made.push(name);
+  }
+  await showMessage("已建立三個等級的腳本",
+    made.join("\n") + "\n\n用法：長按桌面小工具 →「編輯小工具」→ Script 選上面其中一個，Parameter 留空白。\n這三個腳本都會自動更新，不用另外處理。");
+}
+
 // ================== App 內選單 ==================
 async function runInApp() {
   if (!Keychain.contains(KEYCHAIN_KEY)) await askApiKey();
   const auto = await checkUpdate();
   if (auto.status === "updated") { const [t, m] = updateMessage(auto); await showMessage(t, m); return; }
 
-  const menu = ["預覽（中型）", "預覽（小型）", "預覽（大型）", "選擇等級並預覽", "預覽各種天氣背景",
-    "單字庫（複習）", "重新產生今日單字", "設定 / 更換 API Key", `檢查更新（目前 v${SCRIPT_VERSION}）`, "測試 Gemini 連線"];
-  const i = await pick("英文日文每日一單字", menu);
+  const level = resolveLevel("");
+  const items = [
+    ["預覽（中型）", async () => present(buildWidget(await getWord(level), await getWeather(), "medium", level), "medium")],
+    ["預覽（小型）", async () => present(buildWidget(await getWord(level), await getWeather(), "small", level), "small")],
+    ["預覽（大型）", async () => present(buildWidget(await getWord(level), await getWeather(), "large", level), "large")],
+    [`設定等級（目前：${level}）`, chooseLevelSetting],
+    ["建立三個等級的腳本", createLevelScripts],
+    ["預覽各種天氣背景", async () => {
+      const keys = Object.keys(SCENES);
+      const j = await pick("選擇天氣背景", keys.map(k => SCENES[k].label));
+      if (j === -1) return;
+      await present(buildWidget(await getWord(level), { ...(await getWeather()), scene: keys[j] }, "medium", level), "medium");
+    }],
+    ["單字庫（複習）", showLibrary],
+    ["重新產生今日單字", async () => {
+      const lv = Object.keys(LEVELS);
+      const j = await pick("重新產生哪個等級？", lv);
+      if (j === -1) return;
+      await present(buildWidget(await getWord(lv[j], true), await getWeather(), "medium", lv[j]), "medium");
+    }],
+    ["設定 / 更換 API Key", askApiKey],
+    [`檢查更新（目前 v${SCRIPT_VERSION}）`, async () => { const [t, m] = updateMessage(await checkUpdate(true)); await showMessage(t, m); }],
+    ["測試 Gemini 連線", async () => showMessage("Gemini 連線測試", await testGemini())],
+  ];
+  const i = await pick(`英文日文每日一單字（${level}）`, items.map(x => x[0]));
   if (i === -1) return;
-  if (i <= 2) {
-    const fam = ["medium", "small", "large"][i];
-    await present(buildWidget(await getWord(DEFAULT_LEVEL), await getWeather(), fam, DEFAULT_LEVEL), fam);
-  } else if (i === 3) {
-    const lv = Object.keys(LEVELS);
-    const j = await pick("選擇等級", lv);
-    if (j === -1) return;
-    await present(buildWidget(await getWord(lv[j]), await getWeather(), "medium", lv[j]), "medium");
-  } else if (i === 4) {
-    const keys = Object.keys(SCENES);
-    const j = await pick("選擇天氣背景", keys.map(k => SCENES[k].label));
-    if (j === -1) return;
-    await present(buildWidget(await getWord(DEFAULT_LEVEL), { ...(await getWeather()), scene: keys[j] }, "medium", DEFAULT_LEVEL), "medium");
-  } else if (i === 5) {
-    await showLibrary();
-  } else if (i === 6) {
-    const lv = Object.keys(LEVELS);
-    const j = await pick("重新產生哪個等級？", lv);
-    if (j === -1) return;
-    await present(buildWidget(await getWord(lv[j], true), await getWeather(), "medium", lv[j]), "medium");
-  } else if (i === 7) {
-    await askApiKey();
-  } else if (i === 8) {
-    const [t, m] = updateMessage(await checkUpdate(true));
-    await showMessage(t, m);
-  } else if (i === 9) {
-    await showMessage("Gemini 連線測試", await testGemini());
-  }
+  await items[i][1]();
 }
 
 // ================== 主程式 ==================
 const query = args.queryParameters || {};
 if (config.runsInWidget) {
-  const level = normalizeLevel(args.widgetParameter);
+  const level = resolveLevel(args.widgetParameter);
   const family = config.widgetFamily || "medium";
   const [word, wx] = await Promise.all([widgetWord(level), getWeather()]);
   Script.setWidget(buildWidget(word, wx, family, level));
   await checkUpdate();             // 每天一次，新版在下次重新整理時生效
 } else if (["prev", "next", "card"].includes(query.action)) {
-  await showCard(normalizeLevel(query.level), query.action);   // 從小工具的按鈕進來
+  await showCard(query.level ? normalizeLevel(query.level) : resolveLevel(""), query.action);   // 從小工具的按鈕進來
 } else {
   await runInApp();
 }
