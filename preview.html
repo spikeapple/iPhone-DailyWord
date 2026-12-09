@@ -17,6 +17,9 @@
   .zh { font-weight: 900; }
   .en { font-weight: 500; opacity: .95; }
   .ja { font-weight: 700; font-family: "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif; }
+  .nav { display: flex; }
+  .nav span { display: flex; align-items: center; justify-content: center; color: rgba(255,255,255,.85); text-shadow: 0 1px 3px rgba(0,0,0,.45); }
+  .lastrow { display: flex; width: 100%; align-items: center; justify-content: space-between; }
   .kana { opacity: .85; font-family: "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif; }
 </style>
 </head>
@@ -94,6 +97,16 @@ function cloud(ctx, cx, cy, s, hex, alpha) {
   for (const [dx, dy, r] of parts) circle(ctx, cx + dx * s, cy + dy * s, r * s, hex, alpha);
 }
 
+// 把雲放在四個角落（corner: "tl" "tr" "bl" "br"）；ix/iy 是中心離邊的比例，可以是負的（往外超出邊界）
+// 大小有上限（不超過寬度的 12.5%×size/0.25），這樣雲不會伸進中間的文字區
+function cornerCloud(ctx, W, H, corner, size, hex, alpha, ix = 0.05, iy = 0.04) {
+  const U = Math.min(W, H);
+  const s = Math.min(U * size, W * size * 0.5);
+  const x = corner.charAt(1) === "l" ? W * ix : W * (1 - ix);
+  const y = corner.charAt(0) === "t" ? H * iy : H * (1 - iy);
+  cloud(ctx, x, y, s, hex, alpha);
+}
+
 function drawScene(ctx, W, H, scene, seed) {
   const cfg = SCENES[scene] || SCENES.clear;
   const rnd = makeRng(seed);
@@ -104,7 +117,7 @@ function drawScene(ctx, W, H, scene, seed) {
     const sx = W * 0.84, sy = H * 0.2, r = U * 0.16;
     for (let i = 6; i >= 1; i--) circle(ctx, sx, sy, r * (1 + i * 0.35), "#FFF6C8", 0.07);
     circle(ctx, sx, sy, r, "#FFE27A", 1);
-    cloud(ctx, W * 0.18, H * 0.82, U * 0.18, "#FFFFFF", 0.35);
+    cornerCloud(ctx, W, H, "bl", 0.18, "#FFFFFF", 0.35, 0.03, 0.04);
   }
   if (scene === "clear_night") {
     for (let i = 0; i < 55; i++) circle(ctx, rnd() * W, rnd() * H * 0.9, U * (0.004 + rnd() * 0.008), "#FFFFFF", 0.4 + rnd() * 0.6);
@@ -116,15 +129,15 @@ function drawScene(ctx, W, H, scene, seed) {
   if (scene === "cloudy" || scene === "cloudy_night") {
     const night = scene === "cloudy_night";
     if (!night) circle(ctx, W * 0.8, H * 0.2, U * 0.12, "#FFE9A0", 0.8);
-    cloud(ctx, W * 0.78, H * 0.28, U * 0.2, night ? "#7D8BA0" : "#FFFFFF", night ? 0.55 : 0.9);
-    cloud(ctx, W * 0.2, H * 0.2, U * 0.15, night ? "#6A778B" : "#F2F6FA", night ? 0.5 : 0.75);
-    cloud(ctx, W * 0.5, H * 0.92, U * 0.22, night ? "#5E6B7F" : "#FFFFFF", night ? 0.45 : 0.55);
+    cornerCloud(ctx, W, H, "tr", 0.2, night ? "#7D8BA0" : "#FFFFFF", night ? 0.55 : 0.7, 0.04, 0.1);
+    cornerCloud(ctx, W, H, "tl", 0.15, night ? "#6A778B" : "#F2F6FA", night ? 0.5 : 0.6, 0.04, 0.05);
+    cornerCloud(ctx, W, H, "bl", 0.22, night ? "#5E6B7F" : "#FFFFFF", night ? 0.45 : 0.45, 0.03, 0.02);
   }
   if (scene === "rain" || scene === "rain_night" || scene === "thunder") {
     const dark = scene !== "rain";
-    cloud(ctx, W * 0.2, H * 0.05, U * 0.24, dark ? "#3B4558" : "#5A6E82", 0.9);
-    cloud(ctx, W * 0.65, H * 0.0, U * 0.3, dark ? "#323B4C" : "#526679", 0.9);
-    cloud(ctx, W * 1.0, H * 0.08, U * 0.22, dark ? "#3B4558" : "#5A6E82", 0.9);
+    cornerCloud(ctx, W, H, "tl", 0.24, dark ? "#3B4558" : "#5A6E82", 0.9, 0.03, 0.0);
+    cornerCloud(ctx, W, H, "tr", 0.25, dark ? "#323B4C" : "#526679", 0.9, 0.02, -0.02);
+    cornerCloud(ctx, W, H, "tr", 0.18, dark ? "#3B4558" : "#5A6E82", 0.9, -0.03, 0.1);
     if (scene === "thunder") {
       const bx = W * 0.78, by = H * 0.2, s = U * 0.5;
       const pts = [[0, 0], [-0.18, 0.42], [-0.04, 0.42], [-0.16, 0.85], [0.2, 0.32], [0.05, 0.32], [0.14, 0]];
@@ -148,8 +161,8 @@ function drawScene(ctx, W, H, scene, seed) {
     }
   }
   if (scene === "snow") {
-    cloud(ctx, W * 0.25, H * 0.02, U * 0.22, "#EEF3F8", 0.6);
-    cloud(ctx, W * 0.8, H * 0.04, U * 0.25, "#EEF3F8", 0.6);
+    cornerCloud(ctx, W, H, "tl", 0.22, "#EEF3F8", 0.6, 0.03, 0.0);
+    cornerCloud(ctx, W, H, "tr", 0.25, "#EEF3F8", 0.6, 0.02, 0.0);
     for (let i = 0; i < 80; i++) circle(ctx, rnd() * W, rnd() * H, U * (0.008 + rnd() * 0.017), "#FFFFFF", 0.55 + rnd() * 0.45);
   }
   if (scene === "fog") {
@@ -168,11 +181,13 @@ function drawScene(ctx, W, H, scene, seed) {
 
 const FAMILY_SIZE = { small: [170, 170], medium: [364, 170], large: [364, 382], extraLarge: [780, 382] };
 const FONT_SIZE = {               // 中文 / 英文 / 日文 / 假名
-  small: [30, 18, 24, 14],
-  medium: [36, 22, 28, 16],
-  large: [50, 30, 40, 22],
-  extraLarge: [56, 34, 44, 24],
+  small: [27, 18, 24, 14],
+  medium: [32, 22, 28, 16],
+  large: [44, 30, 40, 22],
+  extraLarge: [50, 34, 44, 24],
 };
+// 右下角「‹ ›」按鈕：每顆的寬、高、字級（中型塞在最後一行右側，大型放在最底部一列）
+const NAV_BTN = { w: 40, h: 30, font: 22 };
 
 
 const SAMPLE = { zh: "雨傘", en: "Umbrella", ja: "傘", kana: "かさ" };
@@ -191,12 +206,28 @@ function makeWidget(family, scene, word) {
   const ws = document.createElement("div");
   ws.className = "words";
   const gap1 = family === "small" ? 1 : 3, gap2 = family === "small" ? 4 : 8;
+  const hasKana = word.kana && word.kana !== word.ja;
+  const navHtml = `<div class="nav">` + ["‹", "›"].map(s => `<span style="width:${NAV_BTN.w}px;height:${NAV_BTN.h}px;font-size:${NAV_BTN.font}px">${s}</span>`).join("") + `</div>`;
+  // 和 DailyWord.js 一樣：medium 把按鈕塞進最後一行；large / extraLarge 放右下角，上方留一樣高的空白
+  const lastRow = (inner) => family === "medium"
+    ? `<div class="lastrow"><div style="width:${NAV_BTN.w * 2}px"></div>${inner}${navHtml}</div>` : inner;
+  const padV = family === "medium" ? 6 : 10;
+  const corner = family === "large" || family === "extraLarge";
+  ws.style.padding = `${padV + (corner ? NAV_BTN.h : 0)}px 12px ${padV + (corner ? NAV_BTN.h : 0)}px`;
+  ws.style.boxSizing = "border-box";
+  const jaHtml = `<div class="ja" style="font-size:${fj}px;margin-top:${gap2}px">${word.ja}</div>`;
+  const kanaHtml = `<div class="kana" style="font-size:${fk}px;margin-top:1px">${word.kana}</div>`;
   ws.innerHTML =
     `<div class="zh" style="font-size:${fz}px">${word.zh}</div>` +
     `<div class="en" style="font-size:${fe}px;margin-top:${gap1}px">${word.en}</div>` +
-    `<div class="ja" style="font-size:${fj}px;margin-top:${gap2}px">${word.ja}</div>` +
-    (word.kana && word.kana !== word.ja ? `<div class="kana" style="font-size:${fk}px;margin-top:1px">${word.kana}</div>` : "");
+    (hasKana ? jaHtml + lastRow(kanaHtml) : lastRow(jaHtml));
   box.appendChild(ws);
+  if (corner) {
+    const n = document.createElement("div");
+    n.innerHTML = navHtml;
+    n.style.cssText = `position:absolute;right:12px;bottom:${padV}px`;
+    box.appendChild(n);
+  }
   const item = document.createElement("div");
   item.className = "item";
   item.appendChild(box);

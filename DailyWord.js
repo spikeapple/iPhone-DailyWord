@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.1.0";
+const SCRIPT_VERSION = "1.2.0";
 
 /*
  * 英文日文每日一單字
@@ -13,6 +13,8 @@ const SCRIPT_VERSION = "1.1.0";
  * 等級：長按小工具 → 編輯小工具 → Parameter 輸入「初級 / 中級 / 進階」（空白 = 初級）
  * API Key：第一次在 Scriptable 裡執行時會跳出輸入框，存在 iPhone 鑰匙圈（Keychain）
  * 更新：每天自動檢查 GitHub，有新版會自己換掉這支腳本（下次執行生效）
+ * 單字庫：出過的字都存在 words_db.json（iCloud 可用時存 iCloud），可在 App 內複習
+ * 上一個 / 下一個：中、大型小工具右下角的「‹ ›」會打開 Scriptable 的單字卡
  */
 
 // ================== 設定 ==================
@@ -23,7 +25,9 @@ const KEYCHAIN_KEY = "dailyword_gemini_api_key";
 const GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"];
 const WEATHER_CACHE_MIN = 30;     // 天氣快取分鐘數
 const RETRY_GEMINI_MIN = 30;      // 用備用單字時，多久後再試一次 Gemini
-const HISTORY_MAX = 365;          // 記住多少個出過的字，避免重複
+const AVOID_MAX = 500;            // 送進 prompt 的「避免清單」最多幾個英文字
+const GEMINI_DUP_RETRY = 3;       // Gemini 回傳重複字時，最多重抽幾次
+const EXTRA_MAX_PER_DAY = 20;     // 每個等級每天最多「額外加出」幾個新字（按下一個）
 const DEFAULT_LEVEL = "初級";
 
 const LEVELS = {
@@ -70,14 +74,40 @@ const BACKUP = {
 const fm = FileManager.local();
 const DIR = fm.joinPath(fm.documentsDirectory(), "DailyWord");
 if (!fm.fileExists(DIR)) fm.createDirectory(DIR, true);
-const CACHE_FILE = fm.joinPath(DIR, "word_cache.json");
-const HISTORY_FILE = fm.joinPath(DIR, "history.json");
+const CACHE_FILE = fm.joinPath(DIR, "word_cache.json");     // 只留「幾點試過 Gemini」，單字本身改存單字庫
+const HISTORY_FILE = fm.joinPath(DIR, "history.json");      // 舊版的出題紀錄，只讀不寫（相容用）
 const WEATHER_FILE = fm.joinPath(DIR, "weather_cache.json");
+const NAV_FILE = fm.joinPath(DIR, "nav_state.json");        // 每個等級「目前在看哪個字」
 
 function readJSON(path, fallback) {
   try { return fm.fileExists(path) ? JSON.parse(fm.readString(path)) : fallback; } catch (e) { return fallback; }
 }
 function writeJSON(path, obj) { fm.writeString(path, JSON.stringify(obj)); }
+
+// ---- 單字庫的存放位置：腳本放在 iCloud 就存 iCloud（多支裝置共用），否則存本機 ----
+let store = fm;
+let onICloud = false;
+let SDIR = DIR;
+try {
+  if (String(module.filename).includes("Mobile Documents")) {
+    const ic = FileManager.iCloud();
+    const d = ic.joinPath(ic.documentsDirectory(), "DailyWord");
+    if (!ic.fileExists(d)) ic.createDirectory(d, true);
+    store = ic; onICloud = true; SDIR = d;
+  }
+} catch (e) { store = fm; onICloud = false; SDIR = DIR; }
+const DB_FILE = store.joinPath(SDIR, "words_db.json");
+
+// 讀單字庫用：iCloud 的檔案可能還沒下載，先下載再讀。檔案不存在回傳 fallback；壞掉的 JSON 會丟錯。
+async function readStore(path, fallback) {
+  if (onICloud) { try { await store.downloadFileFromiCloud(path); } catch (e) { /* 檔案可能還不存在 */ } }
+  if (!store.fileExists(path)) return fallback;
+  return JSON.parse(store.readString(path));
+}
+function writeStore(path, obj) {
+  try { store.writeString(path, JSON.stringify(obj)); }
+  catch (e) { console.warn("寫入單字庫失敗：" + e.message); }
+}
 
 function todayKey(d = new Date()) {
   const p = n => String(n).padStart(2, "0");
@@ -101,12 +131,13 @@ function cleanWord(w) {
 }
 
 // ================== Gemini ==================
-async function askGemini(level, history) {
+// avoidList：不要再出的英文字（陣列）；salt：同一天要多個字時讓主題不一樣
+async function askGemini(level, avoidList, salt = 0) {
   const key = Keychain.contains(KEYCHAIN_KEY) ? Keychain.get(KEYCHAIN_KEY) : "";
   if (!key) throw new Error("尚未設定 API Key");
   const date = todayKey();
-  const theme = THEMES[hashStr(date + level) % THEMES.length];
-  const avoid = history.slice(-HISTORY_MAX).join(", ");
+  const theme = THEMES[hashStr(date + level + (salt ? "#" + salt : "")) % THEMES.length];
+  const avoid = avoidList.join(", ");
   const prompt =
 `你是英文與日文的單字老師。請出「今天的一個單字」給台灣的學習者。
 等級：${LEVELS[level]}
@@ -151,36 +182,191 @@ async function askGemini(level, history) {
   throw lastErr || new Error("Gemini 失敗");
 }
 
+// 最後手段：備用表第一個（不管有沒有重複）
 function backupWord(level) {
   const list = BACKUP[level];
   const r = list[hashStr(todayKey()) % list.length];
   return { zh: r[0], en: r[1], ja: r[2], kana: r[3] };
 }
 
-async function getWord(level, force = false) {
-  const cache = readJSON(CACHE_FILE, {});
-  const today = todayKey();
-  const c = cache[level];
-  const now = Date.now();
-  if (!force && c && c.date === today) {
-    if (c.source === "gemini") return c.word;
-    if (c.lastTry && now - c.lastTry < RETRY_GEMINI_MIN * 60000) return c.word;
+// 備用表裡挑一個單字庫還沒有的；全都出過就回傳 null
+function pickBackup(level, others) {
+  const list = BACKUP[level];
+  const start = hashStr(todayKey() + level) % list.length;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[(start + i) % list.length];
+    const w = { zh: r[0], en: r[1], ja: r[2], kana: r[3] };
+    if (!isDup(w, others)) return w;
   }
-  const history = readJSON(HISTORY_FILE, []);
-  let word, source;
+  return null;
+}
+
+// ================== 單字庫（words_db.json）==================
+// 每筆：{ id, level, date, en, zh, ja, kana, source: "gemini"|"backup", createdAt }
+let _db = null;
+
+function normEn(s) { return String(s || "").toLowerCase().trim().replace(/^(a|an|the)\s+/, ""); }
+function isDup(w, list) {          // 英文（正規化後）或日文相同就算重複，跨等級也算
+  const e = normEn(w.en), j = String(w.ja || "").trim();
+  return list.some(r => normEn(r.en) === e || (j && String(r.ja || "").trim() === j));
+}
+function byCreated(a, b) { return a.createdAt - b.createdAt; }
+function makeId() { return Date.now().toString(36) + Math.floor(Math.random() * 1679616).toString(36); }
+function makeRecord(level, w, source, date, createdAt) {
+  return { id: makeId(), level, date, en: w.en, zh: w.zh, ja: w.ja, kana: w.kana || "", source, createdAt };
+}
+function recToWord(r) { return { zh: r.zh, en: r.en, ja: r.ja, kana: r.kana }; }
+function isTodayBackup(r, level) { return r.level === level && r.date === todayKey() && r.source === "backup"; }
+
+async function loadDB() {
+  if (_db) return _db;
+  let exists = true, data = null;
   try {
-    word = await askGemini(level, history);
-    source = "gemini";
-    history.push(word.en);
-    writeJSON(HISTORY_FILE, history.slice(-HISTORY_MAX));
-  } catch (e) {
-    console.warn("Gemini 失敗，改用備用單字：" + e.message);
-    word = (c && c.date === today) ? c.word : backupWord(level);
-    source = "backup";
+    data = await readStore(DB_FILE, null);
+    if (data === null) exists = false;
+  } catch (e) {                       // 檔案壞掉：留一份備份再重建，不要直接蓋掉
+    console.warn("單字庫讀取失敗：" + e.message);
+    try { store.copy(DB_FILE, store.joinPath(SDIR, "words_db.bad-" + Date.now() + ".json")); } catch (e2) { }
+    data = [];
   }
-  cache[level] = { date: today, word, source, lastTry: now };
+  _db = Array.isArray(data) ? data : [];
+  if (!exists) {                      // 第一次：把舊版 word_cache.json 的今日單字搬進來
+    const cache = readJSON(CACHE_FILE, {});
+    for (const level of Object.keys(LEVELS)) {
+      const c = cache[level];
+      if (!c || !c.word || !c.word.en) continue;
+      const w = cleanWord(c.word);
+      if (isDup(w, _db)) continue;
+      _db.push(makeRecord(level, w, c.source === "backup" ? "backup" : "gemini", c.date || todayKey(), c.lastTry || Date.now()));
+    }
+    writeStore(DB_FILE, _db);
+  }
+  return _db;
+}
+async function saveDB() { writeStore(DB_FILE, _db || []); }
+
+function levelList(db, level) { return db.filter(r => r.level === level).sort(byCreated); }
+
+// 避免清單：舊版 history.json + 單字庫（最近的 AVOID_MAX 個）+ 這次已經被判重複的字
+function buildAvoid(others, rejected) {
+  const hist = readJSON(HISTORY_FILE, []);
+  const dbEn = others.slice().sort(byCreated).map(r => r.en);
+  const seen = new Set(), all = [];
+  for (const e of [].concat(Array.isArray(hist) ? hist : [], dbEn, rejected)) {
+    const k = normEn(e);
+    if (k && !seen.has(k)) { seen.add(k); all.push(e); }
+  }
+  return all.slice(-AVOID_MAX);
+}
+
+// 向 Gemini 要一個新字；重複就加進避免清單重抽（最多 GEMINI_DUP_RETRY 次）。
+// 回傳 { word, source } ；Gemini 出錯回傳 { word: null, error }
+async function produceWord(level, others, salt = 0) {
+  const rejected = [];
+  let lastDup = null;
+  for (let t = 0; t <= GEMINI_DUP_RETRY; t++) {
+    let w;
+    try { w = await askGemini(level, buildAvoid(others, rejected), salt); }
+    catch (e) { console.warn("Gemini 失敗：" + e.message); return { word: null, source: "backup", error: e }; }
+    if (!isDup(w, others)) return { word: w, source: "gemini" };
+    console.warn("Gemini 回傳重複的字：" + w.en);
+    lastDup = w; rejected.push(w.en);
+  }
+  const b = pickBackup(level, others);
+  if (b) return { word: b, source: "backup" };
+  return { word: lastDup, source: "gemini", dup: true };   // 備用字也都出過，只好接受重複
+}
+
+// 今天這個等級的「主要單字」（桌面小工具預設顯示的字）
+async function getWord(level, force = false) {
+  const db = await loadDB();
+  const today = todayKey(), now = Date.now();
+  const cache = readJSON(CACHE_FILE, {});
+  const mine = db.filter(r => r.level === level && r.date === today).sort(byCreated);
+  const firstG = mine.find(r => r.source === "gemini");
+  const bk = mine.find(r => r.source === "backup");
+  const c = cache[level];
+  if (!force) {
+    if (firstG) return recToWord(firstG);
+    if (bk && c && c.date === today && c.lastTry && now - c.lastTry < RETRY_GEMINI_MIN * 60000) return recToWord(bk);
+  }
+  const target = force ? (firstG || bk) : bk;                       // 成功時要被換掉的那一筆
+  const others = db.filter(r => r !== target && !isTodayBackup(r, level));
+  const res = await produceWord(level, others, 0);
+
+  let rec;
+  if (res.word && res.source === "gemini") {
+    rec = makeRecord(level, res.word, "gemini", today, target ? target.createdAt : now);
+    for (let i = db.length - 1; i >= 0; i--) if (db[i] === target || isTodayBackup(db[i], level)) db.splice(i, 1);   // 備用字不留
+    db.push(rec);
+  } else if (target) {
+    rec = target;                                                    // 失敗就維持原本那個字
+  } else {
+    const w = res.word || pickBackup(level, others) || backupWord(level);
+    rec = makeRecord(level, w, "backup", today, now);
+    db.push(rec);
+  }
+  await saveDB();
+  cache[level] = { date: today, source: rec.source, lastTry: now };
   writeJSON(CACHE_FILE, cache);
-  return word;
+  return recToWord(rec);
+}
+
+// ================== 上一個 / 下一個（nav_state.json）==================
+// nav[level] = { date, id, extraDate, extraCount }：date 不是今天就視為無效
+function readNav() { return readJSON(NAV_FILE, {}); }
+function setNav(nav, level, rec) {
+  nav[level] = Object.assign({}, nav[level], { date: todayKey(), id: rec.id });
+  writeJSON(NAV_FILE, nav);
+}
+function todayRec(list) {
+  const td = list.filter(r => r.date === todayKey());
+  return td.find(r => r.source === "gemini") || td[0] || null;
+}
+function currentRec(db, level, nav) {
+  const list = levelList(db, level);
+  const s = nav[level];
+  if (s && s.date === todayKey()) { const r = list.find(x => x.id === s.id); if (r) return r; }
+  return todayRec(list);
+}
+
+// 小工具要顯示的字：有「正在看」的字就顯示它，否則是今天的字
+async function widgetWord(level) {
+  const nav = readNav(), s = nav[level];
+  if (s && s.date === todayKey()) {
+    const db = await loadDB();
+    const r = db.find(x => x.id === s.id && x.level === level);
+    if (r) return recToWord(r);
+  }
+  return await getWord(level);
+}
+
+// 回傳 { notice }（有訊息要顯示在卡片上）
+async function navigate(level, dir) {
+  const db = await loadDB(), nav = readNav();
+  const list = levelList(db, level);
+  const cur = currentRec(db, level, nav);
+  const idx = cur ? list.indexOf(cur) : -1;
+  if (dir === "prev") {
+    if (idx <= 0) return { notice: "已經是第一個字" };
+    setNav(nav, level, list[idx - 1]);
+    return {};
+  }
+  if (idx >= 0 && idx < list.length - 1) { setNav(nav, level, list[idx + 1]); return {}; }
+
+  // 已經在最後一個：請 Gemini 再出一個新字
+  const today = todayKey(), n = nav[level] || {};
+  const cnt = n.extraDate === today ? (n.extraCount || 0) : 0;
+  if (cnt >= EXTRA_MAX_PER_DAY) return { notice: `今天加出的單字已達上限（${EXTRA_MAX_PER_DAY} 個）` };
+  const salt = db.filter(r => r.level === level && r.date === today).length;
+  const res = await produceWord(level, db, salt);
+  if (!res.word) return { notice: "產生新字失敗：" + (res.error ? res.error.message : "未知原因") };
+  const rec = makeRecord(level, res.word, res.source, today, Date.now());
+  db.push(rec);
+  await saveDB();
+  nav[level] = Object.assign({}, n, { date: today, id: rec.id, extraDate: today, extraCount: cnt + 1 });
+  writeJSON(NAV_FILE, nav);
+  return {};
 }
 
 // ================== 天氣（Open-Meteo，免費免 Key）==================
@@ -302,6 +488,16 @@ function cloud(ctx, cx, cy, s, hex, alpha) {
   for (const [dx, dy, r] of parts) circle(ctx, cx + dx * s, cy + dy * s, r * s, hex, alpha);
 }
 
+// 把雲放在四個角落（corner: "tl" "tr" "bl" "br"）；ix/iy 是中心離邊的比例，可以是負的（往外超出邊界）
+// 大小有上限（不超過寬度的 12.5%×size/0.25），這樣雲不會伸進中間的文字區
+function cornerCloud(ctx, W, H, corner, size, hex, alpha, ix = 0.05, iy = 0.04) {
+  const U = Math.min(W, H);
+  const s = Math.min(U * size, W * size * 0.5);
+  const x = corner.charAt(1) === "l" ? W * ix : W * (1 - ix);
+  const y = corner.charAt(0) === "t" ? H * iy : H * (1 - iy);
+  cloud(ctx, x, y, s, hex, alpha);
+}
+
 function drawScene(ctx, W, H, scene, seed) {
   const cfg = SCENES[scene] || SCENES.clear;
   const rnd = makeRng(seed);
@@ -312,7 +508,7 @@ function drawScene(ctx, W, H, scene, seed) {
     const sx = W * 0.84, sy = H * 0.2, r = U * 0.16;
     for (let i = 6; i >= 1; i--) circle(ctx, sx, sy, r * (1 + i * 0.35), "#FFF6C8", 0.07);
     circle(ctx, sx, sy, r, "#FFE27A", 1);
-    cloud(ctx, W * 0.18, H * 0.82, U * 0.18, "#FFFFFF", 0.35);
+    cornerCloud(ctx, W, H, "bl", 0.18, "#FFFFFF", 0.35, 0.03, 0.04);
   }
   if (scene === "clear_night") {
     for (let i = 0; i < 55; i++) circle(ctx, rnd() * W, rnd() * H * 0.9, U * (0.004 + rnd() * 0.008), "#FFFFFF", 0.4 + rnd() * 0.6);
@@ -324,15 +520,15 @@ function drawScene(ctx, W, H, scene, seed) {
   if (scene === "cloudy" || scene === "cloudy_night") {
     const night = scene === "cloudy_night";
     if (!night) circle(ctx, W * 0.8, H * 0.2, U * 0.12, "#FFE9A0", 0.8);
-    cloud(ctx, W * 0.78, H * 0.28, U * 0.2, night ? "#7D8BA0" : "#FFFFFF", night ? 0.55 : 0.9);
-    cloud(ctx, W * 0.2, H * 0.2, U * 0.15, night ? "#6A778B" : "#F2F6FA", night ? 0.5 : 0.75);
-    cloud(ctx, W * 0.5, H * 0.92, U * 0.22, night ? "#5E6B7F" : "#FFFFFF", night ? 0.45 : 0.55);
+    cornerCloud(ctx, W, H, "tr", 0.2, night ? "#7D8BA0" : "#FFFFFF", night ? 0.55 : 0.7, 0.04, 0.1);
+    cornerCloud(ctx, W, H, "tl", 0.15, night ? "#6A778B" : "#F2F6FA", night ? 0.5 : 0.6, 0.04, 0.05);
+    cornerCloud(ctx, W, H, "bl", 0.22, night ? "#5E6B7F" : "#FFFFFF", night ? 0.45 : 0.45, 0.03, 0.02);
   }
   if (scene === "rain" || scene === "rain_night" || scene === "thunder") {
     const dark = scene !== "rain";
-    cloud(ctx, W * 0.2, H * 0.05, U * 0.24, dark ? "#3B4558" : "#5A6E82", 0.9);
-    cloud(ctx, W * 0.65, H * 0.0, U * 0.3, dark ? "#323B4C" : "#526679", 0.9);
-    cloud(ctx, W * 1.0, H * 0.08, U * 0.22, dark ? "#3B4558" : "#5A6E82", 0.9);
+    cornerCloud(ctx, W, H, "tl", 0.24, dark ? "#3B4558" : "#5A6E82", 0.9, 0.03, 0.0);
+    cornerCloud(ctx, W, H, "tr", 0.25, dark ? "#323B4C" : "#526679", 0.9, 0.02, -0.02);
+    cornerCloud(ctx, W, H, "tr", 0.18, dark ? "#3B4558" : "#5A6E82", 0.9, -0.03, 0.1);
     if (scene === "thunder") {
       const bx = W * 0.78, by = H * 0.2, s = U * 0.5;
       const pts = [[0, 0], [-0.18, 0.42], [-0.04, 0.42], [-0.16, 0.85], [0.2, 0.32], [0.05, 0.32], [0.14, 0]];
@@ -356,8 +552,8 @@ function drawScene(ctx, W, H, scene, seed) {
     }
   }
   if (scene === "snow") {
-    cloud(ctx, W * 0.25, H * 0.02, U * 0.22, "#EEF3F8", 0.6);
-    cloud(ctx, W * 0.8, H * 0.04, U * 0.25, "#EEF3F8", 0.6);
+    cornerCloud(ctx, W, H, "tl", 0.22, "#EEF3F8", 0.6, 0.03, 0.0);
+    cornerCloud(ctx, W, H, "tr", 0.25, "#EEF3F8", 0.6, 0.02, 0.0);
     for (let i = 0; i < 80; i++) circle(ctx, rnd() * W, rnd() * H, U * (0.008 + rnd() * 0.017), "#FFFFFF", 0.55 + rnd() * 0.45);
   }
   if (scene === "fog") {
@@ -376,11 +572,13 @@ function drawScene(ctx, W, H, scene, seed) {
 
 const FAMILY_SIZE = { small: [170, 170], medium: [364, 170], large: [364, 382], extraLarge: [780, 382] };
 const FONT_SIZE = {               // 中文 / 英文 / 日文 / 假名
-  small: [30, 18, 24, 14],
-  medium: [36, 22, 28, 16],
-  large: [50, 30, 40, 22],
-  extraLarge: [56, 34, 44, 24],
+  small: [27, 18, 24, 14],
+  medium: [32, 22, 28, 16],
+  large: [44, 30, 40, 22],
+  extraLarge: [50, 34, 44, 24],
 };
+// 右下角「‹ ›」按鈕：每顆的寬、高、字級（中型塞在最後一行右側，大型放在最底部一列）
+const NAV_BTN = { w: 40, h: 30, font: 22 };
 // ==== SCENE END ====
 
 function sceneImage(family, scene) {
@@ -394,6 +592,26 @@ function sceneImage(family, scene) {
 }
 
 // ================== 組小工具 ==================
+function actionUrl(action, level) {
+  return `scriptable:///run/${encodeURIComponent(Script.name())}?action=${action}&level=${encodeURIComponent(level)}`;
+}
+
+// 在 stack 裡放「‹」「›」兩顆按鈕（各自帶 url，點了會打開 Scriptable 的單字卡）
+function addNavButtons(stack, level) {
+  for (const [label, action] of [["‹", "prev"], ["›", "next"]]) {
+    const b = stack.addStack();
+    b.size = new Size(NAV_BTN.w, NAV_BTN.h);
+    b.centerAlignContent();
+    b.url = actionUrl(action, level);
+    const t = b.addText(label);
+    t.font = Font.systemFont(NAV_BTN.font);
+    t.textColor = new Color("#FFFFFF", 0.85);
+    t.shadowColor = new Color("#000000", 0.45);
+    t.shadowRadius = 3;
+    t.shadowOffset = new Point(0, 1);
+  }
+}
+
 function addLine(w, text, font, alpha) {
   const t = w.addText(text);
   t.font = font;
@@ -407,9 +625,10 @@ function addLine(w, text, font, alpha) {
   return t;
 }
 
-function buildWidget(word, scene, family) {
+function buildWidget(word, scene, family, level = DEFAULT_LEVEL) {
   const w = new ListWidget();
   const isAccessory = family && family.startsWith("accessory");
+  w.url = actionUrl("card", level);   // 點整塊：打開單字卡（small 只能整塊一個 url）
 
   if (isAccessory) {               // 鎖定畫面：只放文字
     const t1 = w.addText(`${word.zh}  ${word.en}`); t1.font = Font.boldSystemFont(14); t1.lineLimit = 1; t1.minimumScaleFactor = 0.6;
@@ -420,19 +639,44 @@ function buildWidget(word, scene, family) {
   const fam = FONT_SIZE[family] ? family : "medium";
   const [fz, fe, fj, fk] = FONT_SIZE[fam];
   w.backgroundImage = sceneImage(fam, scene);
-  w.setPadding(10, 12, 10, 12);
+  w.setPadding(fam === "medium" ? 6 : 10, 12, fam === "medium" ? 6 : 10, 12);
 
+  // small：沒有按鈕。medium：按鈕塞在最後一行的右側（中型高度很緊，不另外佔一列）。
+  // large / extraLarge：按鈕放在最底部右下角，上方放一樣高的空白，四行字仍然置中。
+  const cornerRow = fam === "large" || fam === "extraLarge";
+  if (cornerRow) w.addSpacer(NAV_BTN.h);
   w.addSpacer();
   addLine(w, word.zh, Font.heavyRoundedSystemFont ? Font.heavyRoundedSystemFont(fz) : Font.heavySystemFont(fz), 1);
   w.addSpacer(fam === "small" ? 1 : 3);
   addLine(w, word.en, Font.mediumRoundedSystemFont ? Font.mediumRoundedSystemFont(fe) : Font.mediumSystemFont(fe), 0.95);
   w.addSpacer(fam === "small" ? 4 : 8);
-  addLine(w, word.ja, Font.boldSystemFont(fj), 1);
-  if (word.kana && word.kana !== word.ja) {
+  const hasKana = word.kana && word.kana !== word.ja;
+  // 最後一行（有假名是假名，否則是日文）：medium 時放進一個橫列，左邊留和按鈕一樣寬的空白，文字才會真的置中
+  const addLast = (text, font, alpha) => {
+    if (fam !== "medium") { addLine(w, text, font, alpha); return; }
+    const row = w.addStack();
+    row.layoutHorizontally();
+    row.centerAlignContent();
+    row.addSpacer(NAV_BTN.w * 2);
+    row.addSpacer();
+    addLine(row, text, font, alpha);
+    row.addSpacer();
+    addNavButtons(row, level);
+  };
+  if (hasKana) {
+    addLine(w, word.ja, Font.boldSystemFont(fj), 1);
     w.addSpacer(1);
-    addLine(w, word.kana, Font.systemFont(fk), 0.85);
+    addLast(word.kana, Font.systemFont(fk), 0.85);
+  } else {
+    addLast(word.ja, Font.boldSystemFont(fj), 1);
   }
   w.addSpacer();
+  if (cornerRow) {
+    const row = w.addStack();
+    row.layoutHorizontally();
+    row.addSpacer();
+    addNavButtons(row, level);
+  }
 
   // 半夜過後換字；天氣每 30 分鐘更新
   const next = new Date(Date.now() + WEATHER_CACHE_MIN * 60000);
@@ -480,38 +724,174 @@ function updateMessage(r) {
   return ["檢查更新失敗", (r.message || "") + "\n請確認網路後再試一次。"];
 }
 
+// ================== 單字卡（UITable 全螢幕）==================
+// action：prev / next / card（從小工具的按鈕或點擊進來）；也可以從單字庫列表進來（action = "card"）
+async function showCard(level, action) {
+  const table = new UITable();
+  table.showSeparators = false;
+  let rec = null, idx = 0, total = 0, notice = "", busyMsg = "載入中…", busy = true;
+
+  async function refreshState() {
+    const db = await loadDB();
+    const list = levelList(db, level);
+    rec = currentRec(db, level, readNav());
+    idx = rec ? list.indexOf(rec) : 0;
+    total = list.length;
+  }
+
+  function textRow(text, size, bold, color, height) {
+    const row = new UITableRow();
+    row.height = height;
+    row.dismissOnSelect = false;
+    const c = row.addText(text);
+    c.centerAligned();
+    c.titleFont = bold ? Font.boldSystemFont(size) : Font.systemFont(size);
+    if (color) c.titleColor = color;
+    table.addRow(row);
+  }
+
+  function render() {
+    table.removeAllRows();
+    textRow(rec ? `${level} ・ ${rec.date} ・ 第 ${idx + 1} / 共 ${total} 個` : level, 14, false, Color.gray(), 44);
+    if (busy) {
+      textRow(busyMsg, 24, true, Color.gray(), 120);
+    } else if (rec) {
+      textRow(rec.zh, 44, true, null, 84);
+      textRow(rec.en, 30, false, null, 56);
+      textRow(rec.ja, 36, true, null, 64);
+      if (rec.kana && rec.kana !== rec.ja) textRow(rec.kana, 22, false, Color.gray(), 44);
+      if (rec.source === "backup") textRow("（備用單字）", 13, false, Color.gray(), 28);
+    }
+    if (notice) textRow(notice, 16, true, Color.orange(), 44);
+
+    const br = new UITableRow();
+    br.height = 64;
+    br.dismissOnSelect = false;
+    const mk = (title, fn) => {
+      const c = UITableCell.button(title);
+      c.centerAligned();
+      c.widthWeight = 1;
+      c.titleColor = Color.blue();
+      c.onTap = fn;
+      br.addCell(c);
+    };
+    mk("‹ 上一個", () => step("prev"));
+    mk("下一個 ›", () => step("next"));
+    table.addRow(br);
+
+    // 關閉：UITable 只能靠「點選 dismissOnSelect 的列」從程式關掉
+    const cr = new UITableRow();
+    cr.height = 56;
+    cr.dismissOnSelect = true;
+    const cc = cr.addText("關閉");
+    cc.centerAligned();
+    cc.titleColor = Color.gray();
+    cr.onSelect = () => {};
+    table.addRow(cr);
+    table.reload();
+  }
+
+  async function step(dir) {
+    if (busy) return;
+    busy = true; notice = "";
+    busyMsg = "產生中…";
+    try {
+      // 只有「下一個」且已經在最後一個時才會等比較久，其他情況瞬間完成
+      const db = await loadDB();
+      const list = levelList(db, level);
+      const cur = currentRec(db, level, readNav());
+      if (dir === "next" && cur && list.indexOf(cur) === list.length - 1) render();   // 先顯示「產生中…」
+      const r = await navigate(level, dir);
+      notice = r.notice || "";
+    } catch (e) { notice = "發生錯誤：" + e.message; }
+    await refreshState();
+    busy = false;
+    render();
+  }
+
+  render();                                   // 先畫「載入中…」
+  const shown = table.present(true);          // 不等它，下面繼續做事
+  try {
+    await getWord(level);                     // 確保今天的字存在（通常小工具已經先做好了）
+    await refreshState();
+    busy = false;
+    render();
+    if (action === "prev" || action === "next") await step(action);
+  } catch (e) {
+    busy = false; notice = "發生錯誤：" + e.message; render();
+  }
+  await shown;
+}
+
+// ================== 單字庫（複習）==================
+async function showLibrary() {
+  while (true) {
+    const db = await loadDB();
+    const table = new UITable();
+    table.showSeparators = true;
+    let picked = null;
+    if (!db.length) {
+      const row = new UITableRow(); row.addText("單字庫還是空的"); table.addRow(row);
+    }
+    for (const lv of Object.keys(LEVELS)) {
+      const list = levelList(db, lv).reverse();          // 最新在上
+      if (!list.length) continue;
+      const head = new UITableRow();
+      head.isHeader = true;
+      head.backgroundColor = Color.dynamic(new Color("#E5E5EA"), new Color("#2C2C2E"));
+      head.addText(`${lv}（${list.length} 個）`);
+      table.addRow(head);
+      for (const r of list) {
+        const row = new UITableRow();
+        row.height = 56;
+        const kana = r.kana && r.kana !== r.ja ? `（${r.kana}）` : "";
+        const c = row.addText(`${r.zh}  ${r.en}  ${r.ja}${kana}`, r.date + (r.source === "backup" ? "　備用單字" : ""));
+        c.titleFont = Font.systemFont(17);
+        c.subtitleFont = Font.systemFont(12);
+        c.subtitleColor = Color.gray();
+        row.onSelect = () => { picked = r; };
+        table.addRow(row);
+      }
+    }
+    await table.present(true);
+    if (!picked) return;
+    setNav(readNav(), picked.level, picked);               // 之後按上下一個，從這裡繼續
+    await showCard(picked.level, "card");                  // 看完卡片關掉，會回到列表
+  }
+}
+
+// ================== App 內選單 ==================
 async function runInApp() {
   if (!Keychain.contains(KEYCHAIN_KEY)) await askApiKey();
   const auto = await checkUpdate();
   if (auto.status === "updated") { const [t, m] = updateMessage(auto); await showMessage(t, m); return; }
 
   const menu = ["預覽（中型）", "預覽（小型）", "預覽（大型）", "選擇等級並預覽", "預覽各種天氣背景",
-    "重新產生今日單字", "設定 / 更換 API Key", "清除出題紀錄", `檢查更新（目前 v${SCRIPT_VERSION}）`];
+    "單字庫（複習）", "重新產生今日單字", "設定 / 更換 API Key", `檢查更新（目前 v${SCRIPT_VERSION}）`];
   const i = await pick("英文日文每日一單字", menu);
   if (i === -1) return;
   if (i <= 2) {
     const fam = ["medium", "small", "large"][i];
-    await present(buildWidget(await getWord(DEFAULT_LEVEL), await getScene(), fam), fam);
+    await present(buildWidget(await getWord(DEFAULT_LEVEL), await getScene(), fam, DEFAULT_LEVEL), fam);
   } else if (i === 3) {
     const lv = Object.keys(LEVELS);
     const j = await pick("選擇等級", lv);
     if (j === -1) return;
-    await present(buildWidget(await getWord(lv[j]), await getScene(), "medium"), "medium");
+    await present(buildWidget(await getWord(lv[j]), await getScene(), "medium", lv[j]), "medium");
   } else if (i === 4) {
     const keys = Object.keys(SCENES);
     const j = await pick("選擇天氣背景", keys.map(k => SCENES[k].label));
     if (j === -1) return;
-    await present(buildWidget(await getWord(DEFAULT_LEVEL), keys[j], "medium"), "medium");
+    await present(buildWidget(await getWord(DEFAULT_LEVEL), keys[j], "medium", DEFAULT_LEVEL), "medium");
   } else if (i === 5) {
+    await showLibrary();
+  } else if (i === 6) {
     const lv = Object.keys(LEVELS);
     const j = await pick("重新產生哪個等級？", lv);
     if (j === -1) return;
-    await present(buildWidget(await getWord(lv[j], true), await getScene(), "medium"), "medium");
-  } else if (i === 6) {
-    await askApiKey();
+    await present(buildWidget(await getWord(lv[j], true), await getScene(), "medium", lv[j]), "medium");
   } else if (i === 7) {
-    writeJSON(HISTORY_FILE, []);
-    await showMessage("已清除出題紀錄");
+    await askApiKey();
   } else if (i === 8) {
     const [t, m] = updateMessage(await checkUpdate(true));
     await showMessage(t, m);
@@ -519,12 +899,15 @@ async function runInApp() {
 }
 
 // ================== 主程式 ==================
+const query = args.queryParameters || {};
 if (config.runsInWidget) {
   const level = normalizeLevel(args.widgetParameter);
   const family = config.widgetFamily || "medium";
-  const [word, scene] = await Promise.all([getWord(level), getScene()]);
-  Script.setWidget(buildWidget(word, scene, family));
+  const [word, scene] = await Promise.all([widgetWord(level), getScene()]);
+  Script.setWidget(buildWidget(word, scene, family, level));
   await checkUpdate();             // 每天一次，新版在下次重新整理時生效
+} else if (["prev", "next", "card"].includes(query.action)) {
+  await showCard(normalizeLevel(query.level), query.action);   // 從小工具的按鈕進來
 } else {
   await runInApp();
 }
