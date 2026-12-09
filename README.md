@@ -1,6 +1,6 @@
 # 英文日文每日一單字（iPhone 桌面小工具）
 
-每天在 iPhone 桌面顯示一個生活常用單字。背景會跟著當地天氣變化，下雨天就是雨天背景。
+每天在 iPhone 桌面顯示一個生活常用單字。背景會跟著當地天氣變化，下雨天就是雨天背景；左上角顯示目前溫度和今日高低溫，右上角顯示所在的區。
 
 ```
 雨傘
@@ -36,7 +36,7 @@ const a = new Alert(); a.title = "安裝完成 🎉"; a.message = "回到 Script
 **3. 第一次設定**
 - 在 Scriptable 首頁點「**每日一單字**」。
 - 跳出「設定 Gemini API Key」時，貼上家裡共用的 Key，再按「儲存」。Key 請找爸爸拿。
-- 詢問定位權限時，選「**使用 App 時允許**」。天氣背景要靠定位。
+- 詢問定位權限時，選「**使用 App 時允許**」。天氣背景、溫度和地區名稱都要靠定位。
 - 選單裡點「預覽（中型）」，看到單字就成功了。
 
 **4. 放到桌面**
@@ -93,6 +93,7 @@ const a = new Alert(); a.title = "安裝完成 🎉"; a.message = "回到 Script
 - **單字庫**：`words_db.json`，每筆有 id、等級、日期、中英日文、來源（gemini / backup）。腳本在 iCloud 內就存 iCloud，否則存本機。備用字之後會被 Gemini 的字換掉。
 - **按鈕**：小工具上的按鈕只是帶網址的文字（`scriptable:///run/...?action=prev|next|card&level=...`），點了會打開 Scriptable 執行腳本並顯示單字卡；「目前在看哪個字」記在 `nav_state.json`（每個等級各一份，隔天自動失效）。
 - **出錯時**：改用程式內建的備用單字。
-- **天氣**：用 Open-Meteo（免費、不用 Key），每 30 分鐘更新一次。
+- **天氣**：用 Open-Meteo（免費、不用 Key），每 30 分鐘更新一次，包含目前溫度和今日高低溫。
+- **地區名稱**：用 iPhone 內建的地名反查（Location.reverseGeocode），優先顯示「區／鄉／鎮」；移動超過 1 公里才重新查。
 - **API Key**：只存在各支手機的鑰匙圈（Keychain），**不會**放進這個 repo。
 - **模型**：依序試 `gemini-flash-latest` → `gemini-2.5-flash` → `gemini-2.0-flash`，可以改 `GEMINI_MODELS`。

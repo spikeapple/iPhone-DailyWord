@@ -20,6 +20,11 @@
   .nav { display: flex; }
   .nav span { display: flex; align-items: center; justify-content: center; color: rgba(255,255,255,.85); text-shadow: 0 1px 3px rgba(0,0,0,.45); }
   .lastrow { display: flex; width: 100%; align-items: center; justify-content: space-between; }
+  .words .mid { flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; width: 100%; }
+  .toprow, .zhrow { display: flex; width: 100%; justify-content: space-between; align-items: flex-start; }
+  .tblock { text-align: left; } .pblock { text-align: right; }
+  .tblock .t { font-weight: 600; } .tblock .hl { font-weight: 500; opacity: .9; } .pblock div { font-weight: 600; }
+  .toprow div, .zhrow .tblock div, .zhrow .pblock div { text-shadow: 0 1px 3px rgba(0,0,0,.55); line-height: 1.15; }
   .kana { opacity: .85; font-family: "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif; }
 </style>
 </head>
@@ -54,6 +59,8 @@ class Ctx {
 /*__SCENE_CODE__*/
 
 const SAMPLE = { zh: "雨傘", en: "Umbrella", ja: "傘", kana: "かさ" };
+const WX = { clear: [26, 28, 20], clear_night: [19, 27, 18], cloudy: [22, 24, 18], cloudy_night: [18, 23, 17], rain: [17, 19, 15], rain_night: [16, 19, 15], snow: [-2, 1, -4], thunder: [21, 25, 19], fog: [14, 18, 12] };
+const PLACE = "大安區";
 
 function makeWidget(family, scene, word) {
   const [W, H] = FAMILY_SIZE[family];
@@ -76,22 +83,25 @@ function makeWidget(family, scene, word) {
     ? `<div class="lastrow"><div style="width:${NAV_BTN.w * 2}px"></div>${inner}${navHtml}</div>` : inner;
   const padV = family === "medium" ? 6 : 10;
   const corner = family === "large" || family === "extraLarge";
-  ws.style.padding = `${padV + (corner ? NAV_BTN.h : 0)}px 12px ${padV + (corner ? NAV_BTN.h : 0)}px`;
+  ws.style.padding = `${padV}px 12px`;
   ws.style.boxSizing = "border-box";
+  // 和 DailyWord.js 一樣：medium 溫度/地名放在中文那一列兩側（各 80 寬）；small/large 放在最上面一列
+  const [ft, fh, fp] = CORNER_FONT[family];
+  const [tmp, hi, lo] = WX[scene];
+  const tHtml = (wd) => `<div class="tblock" style="${wd ? `width:${wd}px;flex:none` : ""}"><div class="t" style="font-size:${ft}px">${tmp}°</div><div class="hl" style="font-size:${fh}px">${hi}° / ${lo}°</div></div>`;
+  const pHtml = (wd) => `<div class="pblock" style="${wd ? `width:${wd}px;flex:none` : ""}"><div style="font-size:${fp}px">📍${PLACE}</div></div>`;
   const jaHtml = `<div class="ja" style="font-size:${fj}px;margin-top:${gap2}px">${word.ja}</div>`;
   const kanaHtml = `<div class="kana" style="font-size:${fk}px;margin-top:1px">${word.kana}</div>`;
+  const zhHtml = `<div class="zh" style="font-size:${fz}px">${word.zh}</div>`;
   ws.innerHTML =
-    `<div class="zh" style="font-size:${fz}px">${word.zh}</div>` +
+    (family !== "medium" ? `<div class="toprow">${tHtml()}${pHtml()}</div>` : "") +
+    `<div class="mid">` +
+    (family === "medium" ? `<div class="zhrow">${tHtml(80)}${zhHtml}${pHtml(80)}</div>` : zhHtml) +
     `<div class="en" style="font-size:${fe}px;margin-top:${gap1}px">${word.en}</div>` +
-    (hasKana ? jaHtml + lastRow(kanaHtml) : lastRow(jaHtml));
-  box.appendChild(ws);
-  if (corner) {
-    const n = document.createElement("div");
-    n.innerHTML = navHtml;
-    n.style.cssText = `position:absolute;right:12px;bottom:${padV}px`;
-    box.appendChild(n);
-  }
-  const item = document.createElement("div");
+    (hasKana ? jaHtml + lastRow(kanaHtml) : lastRow(jaHtml)) +
+    `</div>` +
+    (corner ? `<div style="display:flex;width:100%;justify-content:flex-end">${navHtml}</div>` : "");
+  box.appendChild(ws);  const item = document.createElement("div");
   item.className = "item";
   item.appendChild(box);
   item.appendChild(document.createTextNode(SCENES[scene].label));

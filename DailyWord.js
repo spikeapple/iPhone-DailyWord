@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.2.0";
+const SCRIPT_VERSION = "1.3.0";
 
 /*
  * 英文日文每日一單字
@@ -391,24 +391,58 @@ function codeToScene(code, isDay) {
   return isDay ? "clear" : "clear_night";
 }
 
-async function getScene() {
+// 兩點距離（公里）
+function distKm(a, b, c, d) {
+  const R = 6371, r = Math.PI / 180;
+  const x = (d - b) * r * Math.cos(((a + c) / 2) * r), y = (c - a) * r;
+  return Math.sqrt(x * x + y * y) * R;
+}
+
+// 從反查結果挑「區」：優先挑以 區/区/鄉/鎮 結尾的名稱，否則用 locality
+function pickDistrict(p) {
+  const cands = [p.subLocality, p.locality, p.subAdministrativeArea, p.administrativeArea].filter(Boolean);
+  return cands.find(s => /[區区鄉鎮]$/.test(s)) || p.locality || cands[0] || "";
+}
+
+async function getPlace(lat, lon, saved) {
+  if (saved.place && saved.lat != null && distKm(lat, lon, saved.lat, saved.lon) < 1) return saved.place;
+  try {
+    const res = await Location.reverseGeocode(lat, lon, "zh_TW");
+    if (res && res.length) return pickDistrict(res[0]);
+  } catch (e) { console.warn("地名反查失敗：" + e.message); }
+  return saved.place || "";
+}
+
+// 回傳 { scene, temp, hi, lo, place }；temp/hi/lo 可能是 null（抓不到時）
+async function getWeather() {
   const saved = readJSON(WEATHER_FILE, {});
-  if (saved.time && Date.now() - saved.time < WEATHER_CACHE_MIN * 60000 && saved.scene) return saved.scene;
+  const fresh = saved.time && Date.now() - saved.time < WEATHER_CACHE_MIN * 60000;
+  if (fresh && saved.scene && saved.temp != null) {
+    return { scene: saved.scene, temp: saved.temp, hi: saved.hi, lo: saved.lo, place: saved.place || "" };
+  }
   try {
     const { lat, lon } = await getLocation();
-    const req = new Request(`https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lon.toFixed(3)}&current=weather_code,is_day&timezone=auto`);
+    const req = new Request(`https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lon.toFixed(3)}` +
+      `&current=weather_code,is_day,temperature_2m&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto`);
     req.timeoutInterval = 15;
     const res = await req.loadJSON();
     const scene = codeToScene(res.current.weather_code, res.current.is_day === 1);
-    writeJSON(WEATHER_FILE, { time: Date.now(), scene, lat, lon, code: res.current.weather_code });
-    return scene;
+    const num = v => (typeof v === "number" ? Math.round(v) : null);
+    const temp = num(res.current.temperature_2m);
+    const hi = num(res.daily && res.daily.temperature_2m_max && res.daily.temperature_2m_max[0]);
+    const lo = num(res.daily && res.daily.temperature_2m_min && res.daily.temperature_2m_min[0]);
+    const place = await getPlace(lat, lon, saved);
+    writeJSON(WEATHER_FILE, { time: Date.now(), scene, temp, hi, lo, place, lat, lon, code: res.current.weather_code });
+    return { scene, temp, hi, lo, place };
   } catch (e) {
     console.warn("天氣取得失敗：" + e.message);
-    if (saved.scene) return saved.scene;
+    if (saved.scene) return { scene: saved.scene, temp: saved.temp ?? null, hi: saved.hi ?? null, lo: saved.lo ?? null, place: saved.place || "" };
     const h = new Date().getHours();
-    return (h >= 6 && h < 18) ? "clear" : "clear_night";
+    return { scene: (h >= 6 && h < 18) ? "clear" : "clear_night", temp: null, hi: null, lo: null, place: "" };
   }
 }
+
+async function getScene() { return (await getWeather()).scene; }
 
 // ================== 自動更新 ==================
 const UPDATE_FILE = fm.joinPath(DIR, "update.json");
@@ -505,21 +539,21 @@ function drawScene(ctx, W, H, scene, seed) {
   const U = Math.min(W, H);
 
   if (scene === "clear") {
-    const sx = W * 0.84, sy = H * 0.2, r = U * 0.16;
+    const sx = W * 0.86, sy = H * 0.5, r = U * 0.16;   // 右側中間（右上角留給地名）
     for (let i = 6; i >= 1; i--) circle(ctx, sx, sy, r * (1 + i * 0.35), "#FFF6C8", 0.07);
     circle(ctx, sx, sy, r, "#FFE27A", 1);
     cornerCloud(ctx, W, H, "bl", 0.18, "#FFFFFF", 0.35, 0.03, 0.04);
   }
   if (scene === "clear_night") {
     for (let i = 0; i < 55; i++) circle(ctx, rnd() * W, rnd() * H * 0.9, U * (0.004 + rnd() * 0.008), "#FFFFFF", 0.4 + rnd() * 0.6);
-    const mx = W * 0.84, my = H * 0.22, r = U * 0.13;
+    const mx = W * 0.86, my = H * 0.5, r = U * 0.13;
     for (let i = 4; i >= 1; i--) circle(ctx, mx, my, r * (1 + i * 0.3), "#C9D8FF", 0.06);
     circle(ctx, mx, my, r, "#F4EBC4", 1);
     circle(ctx, mx + r * 0.45, my - r * 0.3, r * 0.85, "#14284C", 1); // 月牙
   }
   if (scene === "cloudy" || scene === "cloudy_night") {
     const night = scene === "cloudy_night";
-    if (!night) circle(ctx, W * 0.8, H * 0.2, U * 0.12, "#FFE9A0", 0.8);
+    if (!night) circle(ctx, W * 0.86, H * 0.5, U * 0.12, "#FFE9A0", 0.8);
     cornerCloud(ctx, W, H, "tr", 0.2, night ? "#7D8BA0" : "#FFFFFF", night ? 0.55 : 0.7, 0.04, 0.1);
     cornerCloud(ctx, W, H, "tl", 0.15, night ? "#6A778B" : "#F2F6FA", night ? 0.5 : 0.6, 0.04, 0.05);
     cornerCloud(ctx, W, H, "bl", 0.22, night ? "#5E6B7F" : "#FFFFFF", night ? 0.45 : 0.45, 0.03, 0.02);
@@ -563,6 +597,10 @@ function drawScene(ctx, W, H, scene, seed) {
       ctx.fillRect(new Rect(x, y, W * (0.6 + rnd() * 0.5), U * 0.06));
     }
   }
+  // 上緣淡淡的陰影，讓左上溫度、右上地名在白雲上也看得清楚（一層層從頂端往下疊，漸層平滑沒有接縫）
+  { const N = 30, top = H * 0.34, a = 0.0118;
+    ctx.setFillColor(new Color("#000000", a));
+    for (let i = 0; i < N; i++) ctx.fillRect(new Rect(0, 0, W, top * (1 - i / N))); }
   // 淺色背景加一層暗化，讓白字清楚
   if (["clear", "cloudy", "snow", "fog"].includes(scene)) {
     ctx.setFillColor(new Color("#000000", 0.14));
@@ -577,6 +615,8 @@ const FONT_SIZE = {               // 中文 / 英文 / 日文 / 假名
   large: [44, 30, 40, 22],
   extraLarge: [50, 34, 44, 24],
 };
+// 左上溫度 / 右上地名的字級：[目前溫度, 高低溫, 地名]
+const CORNER_FONT = { small: [14, 9, 11], medium: [17, 11, 13], large: [22, 13, 16], extraLarge: [22, 13, 16] };
 // 右下角「‹ ›」按鈕：每顆的寬、高、字級（中型塞在最後一行右側，大型放在最底部一列）
 const NAV_BTN = { w: 40, h: 30, font: 22 };
 // ==== SCENE END ====
@@ -625,7 +665,45 @@ function addLine(w, text, font, alpha) {
   return t;
 }
 
-function buildWidget(word, scene, family, level = DEFAULT_LEVEL) {
+function styleCorner(t, size, alpha, bold) {
+  t.font = bold ? Font.semiboldSystemFont(size) : Font.mediumSystemFont(size);
+  t.textColor = new Color("#FFFFFF", alpha);
+  t.lineLimit = 1;
+  t.minimumScaleFactor = 0.6;
+  t.shadowColor = new Color("#000000", 0.55);
+  t.shadowRadius = 3;
+  t.shadowOffset = new Point(0, 1);
+}
+
+// 左上：目前溫度＋今日高低溫（給 width 時寬度固定，讓中間的字保持置中）
+function addTempBlock(parent, wx, fam, width) {
+  const [ft, fh] = CORNER_FONT[fam];
+  const box = parent.addStack();
+  box.layoutVertically();
+  if (width) box.size = new Size(width, 0);
+  if (wx.temp != null) {
+    const r = box.addStack(); styleCorner(r.addText(`${wx.temp}°`), ft, 1, true); r.addSpacer();
+  }
+  if (wx.hi != null && wx.lo != null) {
+    const r = box.addStack(); styleCorner(r.addText(`${wx.hi}° / ${wx.lo}°`), fh, 0.9, false); r.addSpacer();
+  }
+  return box;
+}
+
+// 右上：📍區名
+function addPlaceBlock(parent, wx, fam, width) {
+  const box = parent.addStack();
+  box.layoutHorizontally();
+  if (width) box.size = new Size(width, 0);
+  box.addSpacer();
+  if (wx.place) styleCorner(box.addText("📍" + wx.place), CORNER_FONT[fam][2], 1, true);
+  return box;
+}
+
+// wx：天氣物件 { scene, temp, hi, lo, place }，或只給場景名稱字串（預覽背景用）
+function buildWidget(word, wx, family, level = DEFAULT_LEVEL) {
+  if (typeof wx === "string") wx = { scene: wx, temp: null, hi: null, lo: null, place: "" };
+  const scene = wx.scene;
   const w = new ListWidget();
   const isAccessory = family && family.startsWith("accessory");
   w.url = actionUrl("card", level);   // 點整塊：打開單字卡（small 只能整塊一個 url）
@@ -642,11 +720,31 @@ function buildWidget(word, scene, family, level = DEFAULT_LEVEL) {
   w.setPadding(fam === "medium" ? 6 : 10, 12, fam === "medium" ? 6 : 10, 12);
 
   // small：沒有按鈕。medium：按鈕塞在最後一行的右側（中型高度很緊，不另外佔一列）。
-  // large / extraLarge：按鈕放在最底部右下角，上方放一樣高的空白，四行字仍然置中。
+  // large / extraLarge：按鈕放在最底部右下角。
+  // 溫度 / 地名：medium 放在中文那一列的左右兩側（不佔高度）；small / large 放在最上面一列。
   const cornerRow = fam === "large" || fam === "extraLarge";
-  if (cornerRow) w.addSpacer(NAV_BTN.h);
+  const zhFont = Font.heavyRoundedSystemFont ? Font.heavyRoundedSystemFont(fz) : Font.heavySystemFont(fz);
+  if (fam !== "medium") {
+    const top = w.addStack();
+    top.layoutHorizontally();
+    top.topAlignContent();
+    addTempBlock(top, wx, fam);
+    top.addSpacer();
+    addPlaceBlock(top, wx, fam);
+  }
   w.addSpacer();
-  addLine(w, word.zh, Font.heavyRoundedSystemFont ? Font.heavyRoundedSystemFont(fz) : Font.heavySystemFont(fz), 1);
+  if (fam === "medium") {
+    const row = w.addStack();
+    row.layoutHorizontally();
+    row.topAlignContent();
+    addTempBlock(row, wx, fam, 80);
+    row.addSpacer();
+    addLine(row, word.zh, zhFont, 1);
+    row.addSpacer();
+    addPlaceBlock(row, wx, fam, 80);
+  } else {
+    addLine(w, word.zh, zhFont, 1);
+  }
   w.addSpacer(fam === "small" ? 1 : 3);
   addLine(w, word.en, Font.mediumRoundedSystemFont ? Font.mediumRoundedSystemFont(fe) : Font.mediumSystemFont(fe), 0.95);
   w.addSpacer(fam === "small" ? 4 : 8);
@@ -872,24 +970,24 @@ async function runInApp() {
   if (i === -1) return;
   if (i <= 2) {
     const fam = ["medium", "small", "large"][i];
-    await present(buildWidget(await getWord(DEFAULT_LEVEL), await getScene(), fam, DEFAULT_LEVEL), fam);
+    await present(buildWidget(await getWord(DEFAULT_LEVEL), await getWeather(), fam, DEFAULT_LEVEL), fam);
   } else if (i === 3) {
     const lv = Object.keys(LEVELS);
     const j = await pick("選擇等級", lv);
     if (j === -1) return;
-    await present(buildWidget(await getWord(lv[j]), await getScene(), "medium", lv[j]), "medium");
+    await present(buildWidget(await getWord(lv[j]), await getWeather(), "medium", lv[j]), "medium");
   } else if (i === 4) {
     const keys = Object.keys(SCENES);
     const j = await pick("選擇天氣背景", keys.map(k => SCENES[k].label));
     if (j === -1) return;
-    await present(buildWidget(await getWord(DEFAULT_LEVEL), keys[j], "medium", DEFAULT_LEVEL), "medium");
+    await present(buildWidget(await getWord(DEFAULT_LEVEL), { ...(await getWeather()), scene: keys[j] }, "medium", DEFAULT_LEVEL), "medium");
   } else if (i === 5) {
     await showLibrary();
   } else if (i === 6) {
     const lv = Object.keys(LEVELS);
     const j = await pick("重新產生哪個等級？", lv);
     if (j === -1) return;
-    await present(buildWidget(await getWord(lv[j], true), await getScene(), "medium", lv[j]), "medium");
+    await present(buildWidget(await getWord(lv[j], true), await getWeather(), "medium", lv[j]), "medium");
   } else if (i === 7) {
     await askApiKey();
   } else if (i === 8) {
@@ -903,8 +1001,8 @@ const query = args.queryParameters || {};
 if (config.runsInWidget) {
   const level = normalizeLevel(args.widgetParameter);
   const family = config.widgetFamily || "medium";
-  const [word, scene] = await Promise.all([widgetWord(level), getScene()]);
-  Script.setWidget(buildWidget(word, scene, family, level));
+  const [word, wx] = await Promise.all([widgetWord(level), getWeather()]);
+  Script.setWidget(buildWidget(word, wx, family, level));
   await checkUpdate();             // 每天一次，新版在下次重新整理時生效
 } else if (["prev", "next", "card"].includes(query.action)) {
   await showCard(normalizeLevel(query.level), query.action);   // 從小工具的按鈕進來
