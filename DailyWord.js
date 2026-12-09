@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.3.0";
+const SCRIPT_VERSION = "1.3.1";
 
 /*
  * 英文日文每日一單字
@@ -22,7 +22,8 @@ const UPDATE_URL = "https://raw.githubusercontent.com/spikeapple/iPhone-DailyWor
 const UPDATE_CHECK_HOURS = 24;
 const KEYCHAIN_KEY = "dailyword_gemini_api_key";
 // 依序嘗試的模型，第一個失敗會換下一個
-const GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"];
+// 備用模型清單：程式每天會先問 Google 可用的 Flash 模型，查不到才用這份
+const GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-2.5-flash-lite"];
 const WEATHER_CACHE_MIN = 30;     // 天氣快取分鐘數
 const RETRY_GEMINI_MIN = 30;      // 用備用單字時，多久後再試一次 Gemini
 const AVOID_MAX = 500;            // 送進 prompt 的「避免清單」最多幾個英文字
@@ -163,23 +164,95 @@ async function askGemini(level, avoidList, salt = 0) {
     },
   };
 
-  let lastErr = null;
-  for (const model of GEMINI_MODELS) {
-    try {
-      const req = new Request(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
-      req.method = "POST";
-      req.timeoutInterval = 20;
-      req.headers = { "Content-Type": "application/json", "x-goog-api-key": key };
-      req.body = JSON.stringify(body);
-      const res = await req.loadJSON();
-      if (res.error) throw new Error(`${model}: ${res.error.message}`);
-      const text = res.candidates[0].content.parts.map(p => p.text || "").join("");
-      const w = cleanWord(JSON.parse(text));
-      if (!w.zh || !w.en || !w.ja) throw new Error(`${model}: 回傳欄位不完整`);
-      return w;
-    } catch (e) { lastErr = e; }
+  const models = await geminiModels(key);
+  const fails = [];
+  for (const model of models) {
+    const r = await callModel(key, model, body);
+    if (r.word) return r.word;
+    fails.push(`${model}：${r.reason}`);
   }
-  throw lastErr || new Error("Gemini 失敗");
+  const err = new Error(summarizeFails(fails));
+  err.details = fails;
+  throw err;
+}
+
+// 把 Gemini 的錯誤翻成看得懂的短句
+function explainError(status, msg) {
+  const m = (msg || "").toLowerCase();
+  if (status === 429 || m.includes("quota") || m.includes("resource_exhausted") || m.includes("rate")) return "額度用完或太頻繁（429）";
+  if (status === 503 || m.includes("overloaded") || m.includes("unavailable")) return "伺服器忙碌（503）";
+  if (status === 404 || m.includes("not found") || m.includes("no longer available") || m.includes("not supported")) return "模型不能用（404）";
+  if (status === 400 && m.includes("api key")) return "API Key 無效";
+  if (status === 403) return "沒有權限（403），請檢查 API Key";
+  return (status ? `HTTP ${status}：` : "") + (msg || "未知錯誤").slice(0, 80);
+}
+
+function summarizeFails(fails) {
+  if (!fails.length) return "找不到可用的 Gemini 模型";
+  const reasons = [...new Set(fails.map(f => f.split("：").slice(1).join("：")))];
+  return reasons.join("；");
+}
+
+// 呼叫一個模型；回傳 { word } 或 { reason, raw }
+async function callModel(key, model, body) {
+  const req = new Request(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
+  req.method = "POST";
+  req.timeoutInterval = 20;
+  req.headers = { "Content-Type": "application/json", "x-goog-api-key": key };
+  req.body = JSON.stringify(body);
+  try {
+    const res = await req.loadJSON();
+    const status = req.response ? req.response.statusCode : 0;
+    if (res.error) return { reason: explainError(res.error.code || status, res.error.message), raw: res.error.message };
+    const text = res.candidates[0].content.parts.map(p => p.text || "").join("");
+    const w = cleanWord(JSON.parse(text));
+    if (!w.zh || !w.en || !w.ja) return { reason: "回傳欄位不完整" };
+    return { word: w };
+  } catch (e) {
+    return { reason: "連線失敗：" + e.message.slice(0, 60), raw: e.message };
+  }
+}
+
+// 問 Google 這把 Key 現在能用哪些 Flash 模型（每天查一次），查不到就用 GEMINI_MODELS
+const MODELS_FILE = fm.joinPath(DIR, "models.json");
+async function geminiModels(key, force = false) {
+  const saved = readJSON(MODELS_FILE, {});
+  if (!force && saved.time && Date.now() - saved.time < 24 * 3600000 && saved.list && saved.list.length) return saved.list;
+  let found = [];
+  try {
+    const req = new Request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000");
+    req.timeoutInterval = 15;
+    req.headers = { "x-goog-api-key": key };
+    const res = await req.loadJSON();
+    const verOf = n => { const m = n.match(/gemini-(\d+(?:\.\d+)?)/); return m ? parseFloat(m[1]) : 0; };
+    found = (res.models || [])
+      .filter(m => (m.supportedGenerationMethods || []).includes("generateContent"))
+      .map(m => m.name.replace(/^models\//, ""))
+      .filter(n => /^gemini-/.test(n) && /flash/.test(n) && !/image|tts|audio|live|embed|vision|thinking|exp/.test(n))
+      .sort((a, b) => {
+        const score = n => (/-latest$/.test(n) ? 1000 : 0) + verOf(n) * 10 - (/lite/.test(n) ? 3 : 0) - (/preview/.test(n) ? 5 : 0) - (/-\d{3,}$/.test(n) ? 1 : 0);
+        return score(b) - score(a);
+      });
+  } catch (e) { console.warn("查詢模型清單失敗：" + e.message); }
+  const list = [...new Set([...found.slice(0, 4), ...GEMINI_MODELS])].slice(0, 5);
+  if (found.length) writeJSON(MODELS_FILE, { time: Date.now(), list, found });
+  return list;
+}
+
+// 診斷：逐一測試每個模型，回傳文字報告
+async function testGemini() {
+  const key = Keychain.contains(KEYCHAIN_KEY) ? Keychain.get(KEYCHAIN_KEY) : "";
+  if (!key) return "尚未設定 API Key";
+  const models = await geminiModels(key, true);
+  const saved = readJSON(MODELS_FILE, {});
+  const body = { contents: [{ role: "user", parts: [{ text: '回傳 JSON：{"zh":"蘋果","en":"Apple","ja":"りんご","kana":"りんご"}' }] }],
+    generationConfig: { responseMimeType: "application/json" } };
+  const lines = [`這把 Key 可用的 Flash 模型：${(saved.found || []).join(", ") || "（查不到，改用內建清單）"}`, ""];
+  for (const m of models) {
+    const r = await callModel(key, m, body);
+    lines.push(r.word ? `✅ ${m}` : `❌ ${m}：${r.reason}`);
+  }
+  return lines.join("\n");
 }
 
 // 最後手段：備用表第一個（不管有沒有重複）
@@ -860,7 +933,7 @@ async function showCard(level, action) {
       if (rec.kana && rec.kana !== rec.ja) textRow(rec.kana, 22, false, Color.gray(), 44);
       if (rec.source === "backup") textRow("（備用單字）", 13, false, Color.gray(), 28);
     }
-    if (notice) textRow(notice, 16, true, Color.orange(), 44);
+    if (notice) textRow(notice, 15, true, Color.orange(), 80);   // 高一點，長訊息可以換行
 
     const br = new UITableRow();
     br.height = 64;
@@ -965,7 +1038,7 @@ async function runInApp() {
   if (auto.status === "updated") { const [t, m] = updateMessage(auto); await showMessage(t, m); return; }
 
   const menu = ["預覽（中型）", "預覽（小型）", "預覽（大型）", "選擇等級並預覽", "預覽各種天氣背景",
-    "單字庫（複習）", "重新產生今日單字", "設定 / 更換 API Key", `檢查更新（目前 v${SCRIPT_VERSION}）`];
+    "單字庫（複習）", "重新產生今日單字", "設定 / 更換 API Key", `檢查更新（目前 v${SCRIPT_VERSION}）`, "測試 Gemini 連線"];
   const i = await pick("英文日文每日一單字", menu);
   if (i === -1) return;
   if (i <= 2) {
@@ -993,6 +1066,8 @@ async function runInApp() {
   } else if (i === 8) {
     const [t, m] = updateMessage(await checkUpdate(true));
     await showMessage(t, m);
+  } else if (i === 9) {
+    await showMessage("Gemini 連線測試", await testGemini());
   }
 }
 

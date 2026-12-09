@@ -96,4 +96,4 @@ const a = new Alert(); a.title = "安裝完成 🎉"; a.message = "回到 Script
 - **天氣**：用 Open-Meteo（免費、不用 Key），每 30 分鐘更新一次，包含目前溫度和今日高低溫。
 - **地區名稱**：用 iPhone 內建的地名反查（Location.reverseGeocode），優先顯示「區／鄉／鎮」；移動超過 1 公里才重新查。
 - **API Key**：只存在各支手機的鑰匙圈（Keychain），**不會**放進這個 repo。
-- **模型**：依序試 `gemini-flash-latest` → `gemini-2.5-flash` → `gemini-2.0-flash`，可以改 `GEMINI_MODELS`。
+- **模型**：每天先問 Google 這把 Key 能用哪些 Flash 模型，自動挑最新的；查不到才用 `GEMINI_MODELS`。出問題時，在選單點「測試 Gemini 連線」可以看到每個模型的狀況。
