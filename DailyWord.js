@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.3.1";
+const SCRIPT_VERSION = "1.3.2";
 
 /*
  * 英文日文每日一單字
@@ -23,7 +23,8 @@ const UPDATE_CHECK_HOURS = 24;
 const KEYCHAIN_KEY = "dailyword_gemini_api_key";
 // 依序嘗試的模型，第一個失敗會換下一個
 // 備用模型清單：程式每天會先問 Google 可用的 Flash 模型，查不到才用這份
-const GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-2.5-flash-lite"];
+const GEMINI_MODELS = ["gemini-flash-lite-latest", "gemini-2.5-flash-lite", "gemini-flash-latest"];
+const GEMINI_MAX_TRIES = 3;      // 一次最多試幾個模型（小工具執行時間有限）
 const WEATHER_CACHE_MIN = 30;     // 天氣快取分鐘數
 const RETRY_GEMINI_MIN = 30;      // 用備用單字時，多久後再試一次 Gemini
 const AVOID_MAX = 500;            // 送進 prompt 的「避免清單」最多幾個英文字
@@ -164,11 +165,11 @@ async function askGemini(level, avoidList, salt = 0) {
     },
   };
 
-  const models = await geminiModels(key);
+  const models = (await geminiModels(key)).slice(0, GEMINI_MAX_TRIES);
   const fails = [];
   for (const model of models) {
     const r = await callModel(key, model, body);
-    if (r.word) return r.word;
+    if (r.word) { rememberGoodModel(model); return r.word; }
     fails.push(`${model}：${r.reason}`);
   }
   const err = new Error(summarizeFails(fails));
@@ -197,7 +198,7 @@ function summarizeFails(fails) {
 async function callModel(key, model, body) {
   const req = new Request(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
   req.method = "POST";
-  req.timeoutInterval = 20;
+  req.timeoutInterval = 12;
   req.headers = { "Content-Type": "application/json", "x-goog-api-key": key };
   req.body = JSON.stringify(body);
   try {
@@ -217,7 +218,7 @@ async function callModel(key, model, body) {
 const MODELS_FILE = fm.joinPath(DIR, "models.json");
 async function geminiModels(key, force = false) {
   const saved = readJSON(MODELS_FILE, {});
-  if (!force && saved.time && Date.now() - saved.time < 24 * 3600000 && saved.list && saved.list.length) return saved.list;
+  if (!force && saved.v === 2 && saved.time && Date.now() - saved.time < 24 * 3600000 && saved.list && saved.list.length) return saved.list;
   let found = [];
   try {
     const req = new Request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000");
@@ -229,14 +230,26 @@ async function geminiModels(key, force = false) {
       .filter(m => (m.supportedGenerationMethods || []).includes("generateContent"))
       .map(m => m.name.replace(/^models\//, ""))
       .filter(n => /^gemini-/.test(n) && /flash/.test(n) && !/image|tts|audio|live|embed|vision|thinking|exp/.test(n))
+      .filter(n => !/omni/.test(n))
+      // 出單字不需要大模型：輕量版（lite）反應快、不會逾時，排最前面；同類中 -latest 和新版號優先，preview 排後面
       .sort((a, b) => {
-        const score = n => (/-latest$/.test(n) ? 1000 : 0) + verOf(n) * 10 - (/lite/.test(n) ? 3 : 0) - (/preview/.test(n) ? 5 : 0) - (/-\d{3,}$/.test(n) ? 1 : 0);
+        const score = n => (/lite/.test(n) ? 10000 : 0) + (/-latest$/.test(n) ? 1000 : 0) + verOf(n) * 10 - (/preview/.test(n) ? 500 : 0) - (/-\d{3,}$/.test(n) ? 1 : 0);
         return score(b) - score(a);
       });
   } catch (e) { console.warn("查詢模型清單失敗：" + e.message); }
-  const list = [...new Set([...found.slice(0, 4), ...GEMINI_MODELS])].slice(0, 5);
-  if (found.length) writeJSON(MODELS_FILE, { time: Date.now(), list, found });
+  const good = saved.good ? [saved.good] : [];
+  const list = [...new Set([...good, ...found.slice(0, 4), ...GEMINI_MODELS])].slice(0, 5);
+  if (found.length) writeJSON(MODELS_FILE, { v: 2, time: Date.now(), list, found, good: saved.good });
   return list;
+}
+
+// 記住上次成功的模型，下次第一個就試它
+function rememberGoodModel(model) {
+  const saved = readJSON(MODELS_FILE, {});
+  if (saved.good === model) return;
+  saved.good = model;
+  if (saved.list) saved.list = [model, ...saved.list.filter(m => m !== model)];
+  writeJSON(MODELS_FILE, saved);
 }
 
 // 診斷：逐一測試每個模型，回傳文字報告
@@ -250,6 +263,7 @@ async function testGemini() {
   const lines = [`這把 Key 可用的 Flash 模型：${(saved.found || []).join(", ") || "（查不到，改用內建清單）"}`, ""];
   for (const m of models) {
     const r = await callModel(key, m, body);
+    if (r.word) rememberGoodModel(m);
     lines.push(r.word ? `✅ ${m}` : `❌ ${m}：${r.reason}`);
   }
   return lines.join("\n");
