@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.5.1";
+const SCRIPT_VERSION = "1.5.2";
 
 /*
  * 英文日文每日一單字
@@ -125,11 +125,24 @@ function normalizeLevel(p) {
   return "初級";
 }
 
+// 讀音校正：Gemini 常把片假名（例如「スマホ」）也寫成平假名「すまほ」。
+// 把日文裡每一段片假名轉成平假名，在讀音裡找到就換回片假名（片假名保留原樣）。
+function fixKana(ja, kana) {
+  ja = String(ja || ""); kana = String(kana || "");
+  if (!ja || !kana) return kana;
+  const runs = (ja.match(/[\u30A1-\u30FA\u30FC]+/g) || []).sort((a, b) => b.length - a.length);
+  for (const r of runs) {
+    const hira = r.replace(/[\u30A1-\u30F6]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0x60));
+    if (hira !== r) kana = kana.split(hira).join(r);
+  }
+  return kana;
+}
+
 function cleanWord(w) {
   const t = v => String(v || "").trim();
   let en = t(w.en);
   if (en) en = en.charAt(0).toUpperCase() + en.slice(1);
-  return { zh: t(w.zh), en, ja: t(w.ja), kana: t(w.kana) };
+  return { zh: t(w.zh), en, ja: t(w.ja), kana: fixKana(t(w.ja), t(w.kana)) };
 }
 
 // ================== Gemini ==================
@@ -317,6 +330,7 @@ async function loadDB() {
     data = [];
   }
   _db = Array.isArray(data) ? data : [];
+  for (const r of _db) if (r && r.kana) r.kana = fixKana(r.ja, r.kana);   // 舊資料顯示時也校正
   if (!exists) {                      // 第一次：把舊版 word_cache.json 的今日單字搬進來
     const cache = readJSON(CACHE_FILE, {});
     for (const level of Object.keys(LEVELS)) {

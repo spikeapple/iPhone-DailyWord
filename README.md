@@ -92,6 +92,8 @@ const a = new Alert(); a.title = "安裝完成 🎉"; a.message = "回到 Script
 | `install.js` | 安裝程式（內容和上面第 2 步那段相同） |
 | `preview_template.html` / `build_preview.ps1` | 執行 `build_preview.ps1` 會產生 `preview.html`，在電腦上看背景效果 |
 | `CHANGELOG.md` | 更新日誌 |
+| `ERROR_LOG.md` | 錯誤紀錄（遇過的問題、原因、怎麼修） |
+| `AI_TASKS.md` | AI 交辦事項清單（Opus 規劃 / Sonnet 寫程式 / Haiku 收集資料） |
 
 **發佈新版**
 1. 把 `DailyWord.js` 最上面的 `SCRIPT_VERSION` 版號加一。
@@ -110,3 +112,12 @@ const a = new Alert(); a.title = "安裝完成 🎉"; a.message = "回到 Script
 - **地區名稱**：用 iPhone 內建的地名反查（Location.reverseGeocode），優先顯示「區／鄉／鎮」；移動超過 1 公里才重新查。
 - **API Key**：只存在各支手機的鑰匙圈（Keychain），**不會**放進這個 repo。
 - **模型**：每天先問 Google 這把 Key 能用哪些 Flash 模型，自動挑最新的；查不到才用 `GEMINI_MODELS`。出問題時，在選單點「測試 Gemini 連線」可以看到每個模型的狀況。
+
+## 資料來源與授權
+
+- **天氣**：[Weather data by Open-Meteo.com](https://open-meteo.com/)，授權為 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。本程式只讀取目前溫度、天氣代碼和今日高低溫來決定背景，沒有修改資料。Open-Meteo 的免費 API 僅限非商業使用。
+- **地區名稱**：用 iPhone 內建的地名反查（Apple），只在手機上使用，不會傳到其他地方。
+- **每天的單字**：由 Google Gemini API 產生（依 Google 的 [Gemini API 使用條款](https://ai.google.dev/gemini-api/terms)）。免費版的提示詞和回應可能被 Google 用來改進產品，本程式送出的只有等級和最近出過的英文單字，不含個人資料。
+- **備用單字**：常用的生活詞彙，由本專案自行整理。
+- **背景圖**：天氣場景全部由程式自行繪製，沒有使用其他人的圖片。
+- **本程式**：僅供個人和家人使用，不收費、不上架。
