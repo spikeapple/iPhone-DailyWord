@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.4.0";
+const SCRIPT_VERSION = "1.5.0";
 
 /*
  * 英文日文每日一單字
@@ -787,6 +787,57 @@ function addPlaceBlock(parent, wx, fam, width) {
   return box;
 }
 
+// ---- 鎖定畫面（單色）----
+const LOCK_SYMBOL = {
+  clear: "sun.max.fill", clear_night: "moon.stars.fill",
+  cloudy: "cloud.sun.fill", cloudy_night: "cloud.moon.fill",
+  rain: "cloud.rain.fill", rain_night: "cloud.moon.rain.fill",
+  thunder: "cloud.bolt.rain.fill", snow: "cloud.snow.fill", fog: "cloud.fog.fill",
+};
+function lockText(stack, str, font, opacity = 1) {
+  const t = stack.addText(str);
+  t.font = font; t.lineLimit = 1; t.minimumScaleFactor = 0.5;
+  t.textColor = new Color("#ffffff", opacity);
+  return t;
+}
+function buildLockWidget(w, word, wx, family) {
+  const jaLine = word.kana && word.kana !== word.ja ? `${word.ja}・${word.kana}` : word.ja;
+  if (family === "accessoryInline") {       // 時間上方那一行：只能一行字
+    lockText(w, `${word.zh} ${word.en}`, Font.systemFont(14));
+    return w;
+  }
+  if (family === "accessoryCircular") {     // 圓形：中文＋溫度
+    w.addAccessoryWidgetBackground = true;
+    const c = w.addStack(); c.layoutVertically(); c.centerAlignContent();
+    lockText(c, word.zh, Font.heavySystemFont(16));
+    if (wx.temp != null) lockText(c, `${Math.round(wx.temp)}°`, Font.boldSystemFont(12), 0.85);
+    return w;
+  }
+  // accessoryRectangular：左三行單字，右側天氣圖示＋溫度＋高低溫
+  w.setPadding(2, 4, 2, 2);
+  const row = w.addStack(); row.layoutHorizontally(); row.centerAlignContent();
+  const left = row.addStack(); left.layoutVertically();
+  lockText(left, word.zh, Font.heavySystemFont(17));
+  lockText(left, word.en, Font.systemFont(14));
+  lockText(left, jaLine, Font.systemFont(12), 0.85);
+  row.addSpacer();
+  const right = row.addStack(); right.layoutVertically(); right.centerAlignContent();
+  right.size = new Size(44, 0);
+  const sym = SFSymbol.named(LOCK_SYMBOL[wx.scene] || "cloud.fill");
+  if (sym) {
+    const ir = right.addStack(); ir.addSpacer();
+    const img = ir.addImage(sym.image); img.imageSize = new Size(18, 18); img.tintColor = Color.white();
+    ir.addSpacer();
+  }
+  if (wx.temp != null) {
+    const tr = right.addStack(); tr.addSpacer(); lockText(tr, `${Math.round(wx.temp)}°`, Font.boldSystemFont(15)); tr.addSpacer();
+  }
+  if (wx.hi != null && wx.lo != null) {
+    const hr = right.addStack(); hr.addSpacer(); lockText(hr, `${Math.round(wx.hi)}°/${Math.round(wx.lo)}°`, Font.systemFont(10), 0.85); hr.addSpacer();
+  }
+  return w;
+}
+
 // wx：天氣物件 { scene, temp, hi, lo, place }，或只給場景名稱字串（預覽背景用）
 function buildWidget(word, wx, family, level = DEFAULT_LEVEL) {
   if (typeof wx === "string") wx = { scene: wx, temp: null, hi: null, lo: null, place: "" };
@@ -795,11 +846,7 @@ function buildWidget(word, wx, family, level = DEFAULT_LEVEL) {
   const isAccessory = family && family.startsWith("accessory");
   w.url = actionUrl("card", level);   // 點整塊：打開單字卡（small 只能整塊一個 url）
 
-  if (isAccessory) {               // 鎖定畫面：只放文字
-    const t1 = w.addText(`${word.zh}  ${word.en}`); t1.font = Font.boldSystemFont(14); t1.lineLimit = 1; t1.minimumScaleFactor = 0.6;
-    const t2 = w.addText(word.kana && word.kana !== word.ja ? `${word.ja}（${word.kana}）` : word.ja); t2.font = Font.systemFont(13); t2.lineLimit = 1; t2.minimumScaleFactor = 0.6;
-    return w;
-  }
+  if (isAccessory) return buildLockWidget(w, word, wx, family);   // 鎖定畫面：單色文字
 
   const fam = FONT_SIZE[family] ? family : "medium";
   const [fz, fe, fj, fk] = FONT_SIZE[fam];
@@ -896,6 +943,10 @@ async function pick(title, options) {
 async function present(w, family) {
   if (family === "small") await w.presentSmall();
   else if (family === "large") await w.presentLarge();
+  else if (family === "accessoryRectangular") {
+    if (typeof w.presentAccessoryRectangular === "function") await w.presentAccessoryRectangular();
+    else await showMessage("無法預覽", "這個版本的 Scriptable 不支援鎖定畫面預覽，請直接加到鎖定畫面看。");
+  }
   else await w.presentMedium();
 }
 
@@ -1103,6 +1154,7 @@ async function runInApp() {
     ["預覽（中型）", async () => present(buildWidget(await getWord(level), await getWeather(), "medium", level), "medium")],
     ["預覽（小型）", async () => present(buildWidget(await getWord(level), await getWeather(), "small", level), "small")],
     ["預覽（大型）", async () => present(buildWidget(await getWord(level), await getWeather(), "large", level), "large")],
+    ["預覽（鎖定畫面）", async () => present(buildWidget(await getWord(level), await getWeather(), "accessoryRectangular", level), "accessoryRectangular")],
     [`設定等級（目前：${level}）`, chooseLevelSetting],
     ["建立三個等級的腳本", createLevelScripts],
     ["預覽各種天氣背景", async () => {
