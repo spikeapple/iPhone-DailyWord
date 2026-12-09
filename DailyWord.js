@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.5.0";
+const SCRIPT_VERSION = "1.5.1";
 
 /*
  * 英文日文每日一單字
@@ -800,7 +800,17 @@ function lockText(stack, str, font, opacity = 1) {
   t.textColor = new Color("#ffffff", opacity);
   return t;
 }
+// 鎖定畫面字體大小：[中文, 英文, 日文, 圖示, 溫度, 高低溫, 右欄寬]
+const LOCK_SIZES = {
+  "小": [17, 14, 12, 18, 15, 10, 44],
+  "中": [23, 17, 14, 22, 19, 12, 50],
+  "大": [27, 19, 15, 24, 21, 13, 54],
+};
+const DEFAULT_LOCK_SIZE = "中";
+function lockSize() { const s = readJSON(SETTINGS_FILE, {}); return LOCK_SIZES[s.lockSize] ? s.lockSize : DEFAULT_LOCK_SIZE; }
+
 function buildLockWidget(w, word, wx, family) {
+  const [fz, fe, fj, fi, ft, fh, rw] = LOCK_SIZES[lockSize()];
   const jaLine = word.kana && word.kana !== word.ja ? `${word.ja}・${word.kana}` : word.ja;
   if (family === "accessoryInline") {       // 時間上方那一行：只能一行字
     lockText(w, `${word.zh} ${word.en}`, Font.systemFont(14));
@@ -814,26 +824,26 @@ function buildLockWidget(w, word, wx, family) {
     return w;
   }
   // accessoryRectangular：左三行單字，右側天氣圖示＋溫度＋高低溫
-  w.setPadding(2, 4, 2, 2);
+  w.setPadding(0, 2, 0, 0);
   const row = w.addStack(); row.layoutHorizontally(); row.centerAlignContent();
   const left = row.addStack(); left.layoutVertically();
-  lockText(left, word.zh, Font.heavySystemFont(17));
-  lockText(left, word.en, Font.systemFont(14));
-  lockText(left, jaLine, Font.systemFont(12), 0.85);
+  lockText(left, word.zh, Font.heavySystemFont(fz));
+  lockText(left, word.en, Font.systemFont(fe));
+  lockText(left, jaLine, Font.systemFont(fj), 0.85);
   row.addSpacer();
   const right = row.addStack(); right.layoutVertically(); right.centerAlignContent();
-  right.size = new Size(44, 0);
+  right.size = new Size(rw, 0);
   const sym = SFSymbol.named(LOCK_SYMBOL[wx.scene] || "cloud.fill");
   if (sym) {
     const ir = right.addStack(); ir.addSpacer();
-    const img = ir.addImage(sym.image); img.imageSize = new Size(18, 18); img.tintColor = Color.white();
+    const img = ir.addImage(sym.image); img.imageSize = new Size(fi, fi); img.tintColor = Color.white();
     ir.addSpacer();
   }
   if (wx.temp != null) {
-    const tr = right.addStack(); tr.addSpacer(); lockText(tr, `${Math.round(wx.temp)}°`, Font.boldSystemFont(15)); tr.addSpacer();
+    const tr = right.addStack(); tr.addSpacer(); lockText(tr, `${Math.round(wx.temp)}°`, Font.boldSystemFont(ft)); tr.addSpacer();
   }
   if (wx.hi != null && wx.lo != null) {
-    const hr = right.addStack(); hr.addSpacer(); lockText(hr, `${Math.round(wx.hi)}°/${Math.round(wx.lo)}°`, Font.systemFont(10), 0.85); hr.addSpacer();
+    const hr = right.addStack(); hr.addSpacer(); lockText(hr, `${Math.round(wx.hi)}°/${Math.round(wx.lo)}°`, Font.systemFont(fh), 0.85); hr.addSpacer();
   }
   return w;
 }
@@ -1125,6 +1135,15 @@ async function chooseLevelSetting() {
   await showMessage("已設定等級", msg);
 }
 
+async function chooseLockSize() {
+  const sz = Object.keys(LOCK_SIZES);
+  const cur = lockSize();
+  const j = await pick(`鎖定畫面字體（目前：${cur}）`, sz.map(s => s === cur ? `　✓` : s));
+  if (j === -1) return;
+  writeJSON(SETTINGS_FILE, { ...readJSON(SETTINGS_FILE, {}), lockSize: sz[j] });
+  await showMessage("已設定鎖定畫面字體", `鎖定畫面字體改為「${sz[j]}」。\n可以點「預覽（鎖定畫面）」看看，鎖定畫面會在下次重新整理時換過來。`);
+}
+
 // 把自己複製成「每日一單字-初級 / 中級 / 進階」三個腳本，編輯小工具時可以從 Script 下拉選單選等級
 async function createLevelScripts() {
   const path = module.filename;
@@ -1156,6 +1175,7 @@ async function runInApp() {
     ["預覽（大型）", async () => present(buildWidget(await getWord(level), await getWeather(), "large", level), "large")],
     ["預覽（鎖定畫面）", async () => present(buildWidget(await getWord(level), await getWeather(), "accessoryRectangular", level), "accessoryRectangular")],
     [`設定等級（目前：${level}）`, chooseLevelSetting],
+    [`鎖定畫面字體（目前：${lockSize()}）`, chooseLockSize],
     ["建立三個等級的腳本", createLevelScripts],
     ["預覽各種天氣背景", async () => {
       const keys = Object.keys(SCENES);

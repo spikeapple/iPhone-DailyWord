@@ -57,6 +57,7 @@ const a = new Alert(); a.title = "安裝完成 🎉"; a.message = "回到 Script
 
 鎖定畫面 → 自訂 → 加入小工具 → Scriptable → 選**長方形**那塊，點「Set up」：Script 選「每日一單字」（或等級腳本），When Interacting 選 Run Script。
 顯示三行單字，右邊是天氣圖示、目前溫度和今日高低溫（鎖定畫面只能單色）。點一下會打開單字卡。
+字太小或太大：App 選單「鎖定畫面字體」選 大 / 中 / 小（預設 中）。
 
 ## 等級
 
