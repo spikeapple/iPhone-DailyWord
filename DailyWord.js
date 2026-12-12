@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.5.2";
+const SCRIPT_VERSION = "1.5.3";
 
 /*
  * 英文日文每日一單字
@@ -125,18 +125,58 @@ function normalizeLevel(p) {
   return "初級";
 }
 
+// 讀音對齊（v1.4.0 / v1.5.3，兩支程式同一份）：
+// 把日文切成「要讀音的段（漢字、々〆ヶ、數字）」和「固定段（假名、標點、英文）」，在讀音裡找所有可能的切法，
+// 挑「每個漢字約 2 個假名」最接近的那一組（舊做法用非貪婪正規式，遇到助詞會切錯，例如「一日に」→ 一日：いち）。
+// 回傳 [{ t: 日文原文, r: 讀音（固定段為 ""）, read: 是否為要讀音的段 }]；對不起來回傳 null。
+function alignKana(ja, kana) {
+  try {
+    ja = String(ja || ""); kana = String(kana || "").replace(/\s+/g, "");
+    if (!ja || !kana) return null;
+    const RUN = /[一-鿿㐀-䶿々〆ヶ0-9０-９]+|[^一-鿿㐀-䶿々〆ヶ0-9０-９]+/g;
+    const IS_READ = /^[一-鿿㐀-䶿々〆ヶ0-9０-９]/;
+    const toHira = s => s.replace(/[ァ-ヶ]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0x60));
+    const segs = (ja.match(RUN) || []).map(p => IS_READ.test(p)
+      ? { t: p, read: true }
+      : { t: p, read: false, n: toHira(p).replace(/\s+/g, "") });
+    const K = toHira(kana);                       // 和 kana 等長，位置可以直接對回去
+    let best = null, bestScore = Infinity, steps = 0;
+    const caps = [];
+    const go = (i, pos, score) => {
+      if (++steps > 20000 || score >= bestScore) return;
+      if (i === segs.length) { if (pos === K.length) { bestScore = score; best = caps.slice(); } return; }
+      const s = segs[i];
+      if (!s.read) { if (K.startsWith(s.n, pos)) go(i + 1, pos + s.n.length, score); return; }
+      const want = s.t.length * 2, maxLen = Math.min(K.length - pos, s.t.length * 4 + 2);
+      const lens = [];
+      for (let l = 1; l <= maxLen; l++) lens.push(l);
+      lens.sort((a, b) => Math.abs(a - want) - Math.abs(b - want));   // 先試最像的長度，早點找到解、後面剪枝
+      for (const l of lens) { caps.push([pos, l]); go(i + 1, pos + l, score + Math.abs(l - want)); caps.pop(); }
+    };
+    go(0, 0, 0);
+    if (!best) return null;
+    let ci = 0;
+    return segs.map(s => {
+      if (!s.read) return { t: s.t, r: "", read: false };
+      const [p, l] = best[ci++];
+      return { t: s.t, r: kana.substr(p, l), read: true };
+    });
+  } catch (e) { return null; }
+}
+
 // 讀音校正：Gemini 常把片假名（例如「スマホ」）也寫成平假名「すまほ」。
-// 把日文裡每一段片假名轉成平假名，在讀音裡找到就換回片假名（片假名保留原樣）。
+// v1.4.0 / v1.5.3：先對齊，再把「固定段」換回日文原文（片假名就回來了），漢字的讀音不動。
+// 舊做法是整句字串替換，會誤傷別處的平假名（「バスを飛ばす」→「バスをとバス」）。對不起來就原樣回傳。
 function fixKana(ja, kana) {
   ja = String(ja || ""); kana = String(kana || "");
   if (!ja || !kana) return kana;
-  const runs = (ja.match(/[\u30A1-\u30FA\u30FC]+/g) || []).sort((a, b) => b.length - a.length);
-  for (const r of runs) {
-    const hira = r.replace(/[\u30A1-\u30F6]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0x60));
-    if (hira !== r) kana = kana.split(hira).join(r);
-  }
-  return kana;
+  const a = alignKana(ja, kana);
+  if (!a) return kana;
+  return a.map(x => x.read ? x.r : x.t).join("");
 }
+
+// 讀音（kana）裡不應該有漢字；有的話代表 Gemini 沒有把漢字轉成假名
+const KANJI_RE = /[一-鿿㐀-䶿々〆]/;
 
 function cleanWord(w) {
   const t = v => String(v || "").trim();
@@ -364,12 +404,20 @@ function buildAvoid(others, rejected) {
 // 回傳 { word, source } ；Gemini 出錯回傳 { word: null, error }
 async function produceWord(level, others, salt = 0) {
   const rejected = [];
-  let lastDup = null;
+  let lastDup = null, kanjiRetried = false;
   for (let t = 0; t <= GEMINI_DUP_RETRY; t++) {
     let w;
-    try { w = await askGemini(level, buildAvoid(others, rejected), salt); }
+    try { w = await askGemini(level, buildAvoid(others, rejected), salt + t); }   // 重抽時換主題
     catch (e) { console.warn("Gemini 失敗：" + e.message); return { word: null, source: "backup", error: e }; }
-    if (!isDup(w, others)) return { word: w, source: "gemini" };
+    if (!isDup(w, others)) {
+      // 讀音裡還有漢字（Gemini 偷懶沒轉成假名）：重抽一次（不進避免清單）；重抽用完或已經是最後一次就照收
+      if (KANJI_RE.test(w.kana) && !kanjiRetried && t < GEMINI_DUP_RETRY) {
+        kanjiRetried = true;
+        console.warn("讀音含漢字，重抽：" + w.ja + " / " + w.kana);
+        continue;
+      }
+      return { word: w, source: "gemini" };
+    }
     console.warn("Gemini 回傳重複的字：" + w.en);
     lastDup = w; rejected.push(w.en);
   }
@@ -569,6 +617,16 @@ async function checkUpdate(force = false) {
     const path = module.filename;
     const sfm = path.includes("Mobile Documents") ? FileManager.iCloud() : FileManager.local();
     sfm.writeString(path, code);
+    // 同一個資料夾裡已經存在的「每日一單字.js」「每日一單字-初級/中級/進階.js」也一起換成新版（不存在的不建立）
+    const dir = path.substring(0, path.lastIndexOf("/"));
+    const siblings = [`${LEVEL_SCRIPT_BASE}.js`, ...Object.keys(LEVELS).map(lv => `${LEVEL_SCRIPT_BASE}-${lv}.js`)];
+    for (const name of siblings) {
+      try {
+        const p = sfm.joinPath(dir, name);
+        if (p === path || !sfm.fileExists(p)) continue;
+        sfm.writeString(p, code);
+      } catch (e) { console.warn("更新同資料夾腳本失敗（" + name + "）：" + e.message); }
+    }
     return { status: "updated", version: m[1] };
   } catch (e) {
     console.warn("檢查更新失敗：" + e.message);
@@ -870,6 +928,11 @@ function buildWidget(word, wx, family, level = DEFAULT_LEVEL) {
   const isAccessory = family && family.startsWith("accessory");
   w.url = actionUrl("card", level);   // 點整塊：打開單字卡（small 只能整塊一個 url）
 
+  // 半夜過後換字；天氣每 30 分鐘更新（鎖定畫面和桌面小工具共用同一個時間）
+  const next = new Date(Date.now() + WEATHER_CACHE_MIN * 60000);
+  const midnight = new Date(); midnight.setHours(24, 0, 30, 0);
+  w.refreshAfterDate = next < midnight ? next : midnight;
+
   if (isAccessory) return buildLockWidget(w, word, wx, family);   // 鎖定畫面：單色文字
 
   const fam = FONT_SIZE[family] ? family : "medium";
@@ -933,11 +996,6 @@ function buildWidget(word, wx, family, level = DEFAULT_LEVEL) {
     row.addSpacer();
     addNavButtons(row, level);
   }
-
-  // 半夜過後換字；天氣每 30 分鐘更新
-  const next = new Date(Date.now() + WEATHER_CACHE_MIN * 60000);
-  const midnight = new Date(); midnight.setHours(24, 0, 30, 0);
-  w.refreshAfterDate = next < midnight ? next : midnight;
   return w;
 }
 
@@ -1152,7 +1210,7 @@ async function chooseLevelSetting() {
 async function chooseLockSize() {
   const sz = Object.keys(LOCK_SIZES);
   const cur = lockSize();
-  const j = await pick(`鎖定畫面字體（目前：${cur}）`, sz.map(s => s === cur ? `　✓` : s));
+  const j = await pick(`鎖定畫面字體（目前：${cur}）`, sz.map(s => s === cur ? `${s}　✓` : s));
   if (j === -1) return;
   writeJSON(SETTINGS_FILE, { ...readJSON(SETTINGS_FILE, {}), lockSize: sz[j] });
   await showMessage("已設定鎖定畫面字體", `鎖定畫面字體改為「${sz[j]}」。\n可以點「預覽（鎖定畫面）」看看，鎖定畫面會在下次重新整理時換過來。`);
@@ -1218,9 +1276,23 @@ const query = args.queryParameters || {};
 if (config.runsInWidget) {
   const level = resolveLevel(args.widgetParameter);
   const family = config.widgetFamily || "medium";
-  const [word, wx] = await Promise.all([widgetWord(level), getWeather()]);
+  // 單字和天氣各自保護：失敗就用備用字／中性天氣，確保 Script.setWidget 一定會被呼叫
+  // 單字和天氣同時抓（比較快），各自接住錯誤
+  let [word, wx] = await Promise.all([
+    widgetWord(level).catch(e => { console.warn("取得單字失敗：" + e.message); return null; }),
+    getWeather().catch(e => {
+      console.warn("取得天氣失敗：" + e.message);
+      const h = new Date().getHours();
+      return { scene: (h >= 6 && h < 18) ? "clear" : "clear_night", temp: null, hi: null, lo: null, place: "" };
+    }),
+  ]);
+  if (!word) {
+    try { word = pickBackup(level, await loadDB()) || backupWord(level); }
+    catch (e) { word = backupWord(level); }
+  }
   Script.setWidget(buildWidget(word, wx, family, level));
-  await checkUpdate();             // 每天一次，新版在下次重新整理時生效
+  try { await checkUpdate(); }     // 每天一次，新版在下次重新整理時生效
+  catch (e) { console.warn("檢查更新發生錯誤：" + e.message); }
 } else if (["prev", "next", "card"].includes(query.action)) {
   await showCard(query.level ? normalizeLevel(query.level) : resolveLevel(""), query.action);   // 從小工具的按鈕進來
 } else {
