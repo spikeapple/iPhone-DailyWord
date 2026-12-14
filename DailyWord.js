@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: book-open;
 
-const SCRIPT_VERSION = "1.5.3";
+const SCRIPT_VERSION = "1.6.0";
 
 /*
  * 英文日文每日一單字
@@ -1042,6 +1042,43 @@ function updateMessage(r) {
   return ["檢查更新失敗", (r.message || "") + "\n請確認網路後再試一次。"];
 }
 
+// ================== 發音（iPhone 內建語音）==================
+// 用隱藏的 WebView 呼叫 speechSynthesis，可以指定語言與速度；不行就退回 Scriptable 的 Speech.speak
+let _ttsView = null;
+async function speak(text, lang, rate) {
+  text = String(text || "").trim();
+  if (!text) return;
+  try {
+    if (!_ttsView) { _ttsView = new WebView(); await _ttsView.loadHTML("<html><body></body></html>"); }
+    const js = `(function(){
+      try {
+        var s = window.speechSynthesis;
+        if (!s) { completion("no"); return; }
+        s.cancel();
+        var u = new SpeechSynthesisUtterance(${JSON.stringify(text)});
+        u.lang = ${JSON.stringify(lang)}; u.rate = ${Number(rate) || 1};
+        var vs = s.getVoices().filter(function(v){ return v.lang && v.lang.replace("_","-").indexOf(${JSON.stringify(lang.slice(0, 2))}) === 0; });
+        if (vs.length) u.voice = vs[0];
+        var done = false; var fin = function(r){ if (!done) { done = true; completion(r); } };
+        u.onend = function(){ fin("ok"); }; u.onerror = function(e){ fin("err:" + (e && e.error)); };
+        s.speak(u);
+        setTimeout(function(){ fin("timeout"); }, 30000);
+      } catch (e) { completion("err:" + e.message); }
+    })();`;
+    const r = await _ttsView.evaluateJavaScript(js, true);
+    // 連按時前一句會被 cancel（interrupted／canceled），不要再退回 Speech.speak 重唸一次
+    if (r === "ok" || r === "timeout" || /interrupted|canceled/.test(String(r))) return;
+    console.warn("WebView 發音失敗：" + r);
+  } catch (e) { console.warn("WebView 發音錯誤：" + e.message); }
+  try { await Speech.speak(text); } catch (e) { console.warn("Speech 發音錯誤：" + e.message); }
+}
+// 日文用讀音（平假名）唸，避免漢字被唸錯；讀音裡夾漢字或沒有讀音就用原文
+function jaSpeechText(rec) {
+  const k = String(rec.kana || "").trim();
+  if (k && !/[\u4E00-\u9FFF\u3400-\u4DBF々〆]/.test(k)) return k;
+  return String(rec.ja || "");
+}
+
 // ================== 單字卡（UITable 全螢幕）==================
 // action：prev / next / card（從小工具的按鈕或點擊進來）；也可以從單字庫列表進來（action = "card"）
 async function showCard(level, action) {
@@ -1081,6 +1118,26 @@ async function showCard(level, action) {
       if (rec.source === "backup") textRow("（備用單字）", 13, false, Color.gray(), 28);
     }
     if (notice) textRow(notice, 15, true, Color.orange(), 80);   // 高一點，長訊息可以換行
+
+    // 發音按鈕列：日文、慢速、英文
+    if (!busy && rec) {
+      const pr = new UITableRow();
+      pr.height = 56;
+      pr.dismissOnSelect = false;
+      const mkp = (title, fn) => {
+        const c = UITableCell.button(title);
+        c.centerAligned();
+        c.widthWeight = 1;
+        c.titleColor = Color.blue();
+        c.titleFont = Font.systemFont(17);
+        c.onTap = () => { try { fn().catch(() => {}); } catch (e) {} };
+        pr.addCell(c);
+      };
+      mkp("🔊 日文", () => speak(jaSpeechText(rec), "ja-JP", 1.0));
+      mkp("🐢 慢速", () => speak(jaSpeechText(rec), "ja-JP", 0.6));
+      mkp("🔊 英文", () => speak(rec.en, "en-US", 1.0));
+      table.addRow(pr);
+    }
 
     const br = new UITableRow();
     br.height = 64;
